@@ -1,0 +1,343 @@
+"""ImprovCapture - запис і аналіз фортепіанних імпровізацій.
+
+Запуск:  python app.py
+"""
+from __future__ import annotations
+
+import shutil
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel,
+                               QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+                               QSplitter, QTextEdit, QVBoxLayout, QWidget)
+
+from improv import playback, storage
+from improv.pianoroll import FRAG_COLORS, KeyLabels, PianoRoll
+from improv.recorder import Recorder, default_input_device, input_devices
+
+
+class Bridge(QObject):
+    """Сигнали з фонових потоків у вікно (Qt вимагає міняти інтерфейс лише з головного потоку)."""
+    live_notes = Signal(list)
+    finished = Signal(object)   # (notes, result, folder, timing) або Exception
+    status = Signal(str)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ImprovCapture - запис і аналіз імпровізацій")
+        self.resize(1200, 880)
+        self.bridge = Bridge()
+        self.bridge.live_notes.connect(self.on_live_notes)
+        self.bridge.finished.connect(self.on_finished)
+        self.bridge.status.connect(lambda s: self.statusBar().showMessage(s))
+
+        self.recorder = Recorder()
+        self.folder: Path | None = None
+        self.wav_path: Path | None = None
+        self.notes = []
+        self.live_thread = None
+        self.busy = False
+
+        # --- верхній рядок: мікрофон, кнопки
+        self.device_box = QComboBox()
+        for idx, name in input_devices():
+            self.device_box.addItem(f"{idx}: {name}", idx)
+        dflt = default_input_device()
+        if dflt is not None:
+            i = self.device_box.findData(dflt)
+            if i >= 0:
+                self.device_box.setCurrentIndex(i)
+        from improv.transcriber import SENSITIVITY
+        self.sens_box = QComboBox()
+        self.sens_box.addItems(list(SENSITIVITY))
+        self.sens_box.setCurrentText("середня")
+        self.sens_box.setToolTip("Висока - ловить тихі ноти, але більше зайвих.\n"
+                                 "Низька - менше зайвих нот, але деякі тихі пропускає.")
+        self.rec_btn = QPushButton("●  Старт")
+        self.rec_btn.setMinimumHeight(36)
+        self.rec_btn.clicked.connect(self.toggle_record)
+        self.open_btn = QPushButton("Відкрити аудіофайл…")
+        self.open_btn.clicked.connect(self.open_file)
+        self.level = QProgressBar()
+        self.level.setRange(0, 100)
+        self.level.setTextVisible(False)
+        self.level.setFixedWidth(120)
+        self.time_lbl = QLabel("0:00")
+        self.time_lbl.setMinimumWidth(50)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Мікрофон:"))
+        top.addWidget(self.device_box, 1)
+        top.addWidget(QLabel("Рівень:"))
+        top.addWidget(self.level)
+        top.addWidget(self.time_lbl)
+        top.addWidget(QLabel("Чутливість:"))
+        top.addWidget(self.sens_box)
+        top.addWidget(self.rec_btn)
+        top.addWidget(self.open_btn)
+
+        # --- другий рядок: прослуховування, папка
+        self.play_audio_btn = QPushButton("▶ Прослухати запис")
+        self.play_notes_btn = QPushButton("▶ Прослухати ноти")
+        self.stop_play_btn = QPushButton("■ Зупинити звук")
+        self.folder_btn = QPushButton("Відкрити папку з файлами")
+        self.play_audio_btn.clicked.connect(self.play_audio)
+        self.play_notes_btn.clicked.connect(self.play_notes)
+        self.stop_play_btn.clicked.connect(playback.stop)
+        self.folder_btn.clicked.connect(self.open_folder)
+        row2 = QHBoxLayout()
+        for b in (self.play_audio_btn, self.play_notes_btn, self.stop_play_btn, self.folder_btn):
+            row2.addWidget(b)
+        row2.addStretch(1)
+
+        # --- піано-рол
+        self.roll = PianoRoll()
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.roll)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setFixedHeight(self.roll.height() + 20)
+        roll_row = QHBoxLayout()
+        roll_row.setSpacing(0)
+        roll_row.addWidget(KeyLabels(), 0, Qt.AlignTop)
+        roll_row.addWidget(self.scroll, 1)
+        roll_box = QWidget()
+        roll_box.setLayout(roll_row)
+
+        # --- панель аналізу
+        self.report = QTextEdit()
+        self.report.setReadOnly(True)
+        self.report.setMinimumHeight(180)
+        self.report.setHtml("<p>Натисніть <b>Старт</b> і грайте. Ноти з'являтимуться із затримкою "
+                            "2-3 секунди (помаранчеві). Після <b>Стоп</b> запис буде розпізнано ще раз, "
+                            "точніше (сині ноти), і з'явиться аналіз.</p>")
+
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(roll_box)
+        split.addWidget(self.report)
+        split.setStretchFactor(1, 1)
+
+        lay = QVBoxLayout()
+        lay.addLayout(top)
+        lay.addLayout(row2)
+        lay.addWidget(split, 1)
+        central = QWidget()
+        central.setLayout(lay)
+        self.setCentralWidget(central)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(100)
+        self.timer.timeout.connect(self.tick)
+        self.update_buttons()
+        self.statusBar().showMessage("Завантажую модель розпізнавання…")
+        threading.Thread(target=self.preload, daemon=True).start()
+
+    def preload(self):
+        from improv.transcriber import get_model
+        get_model()
+        self.bridge.status.emit("Готово. Сесії зберігаються в: " + str(storage.SESSIONS_DIR))
+
+    # ---------------------------------------------------------------- запис
+    def toggle_record(self):
+        if self.recorder.running:
+            self.stop_record()
+        else:
+            self.start_record()
+
+    def apply_sensitivity(self):
+        from improv.transcriber import set_sensitivity
+        set_sensitivity(self.sens_box.currentText())
+
+    def start_record(self):
+        playback.stop()
+        self.apply_sensitivity()
+        self.folder = storage.new_session_dir()
+        self.wav_path = self.folder / "recording.wav"
+        try:
+            self.recorder.start(str(self.wav_path), self.device_box.currentData())
+        except Exception as e:
+            QMessageBox.critical(self, "Мікрофон", f"Не вдалося відкрити мікрофон:\n{e}")
+            return
+        self.notes = []
+        self.roll.clear()
+        self.rec_btn.setText("■  Стоп")
+        self.report.setHtml("<p><b>Іде запис…</b></p>")
+        self.timer.start()
+        self.live_thread = threading.Thread(target=self.live_loop, daemon=True)
+        self.live_thread.start()
+        self.update_buttons()
+
+    def live_loop(self):
+        """Фоновий потік: щойно набралося 2 с нового звуку - розпізнаємо шматок."""
+        from improv.transcriber import LiveTranscriber, get_model
+        try:
+            get_model()
+            lt = LiveTranscriber(self.recorder.sr)
+            while self.recorder.running:
+                if lt.ready(self.recorder.samples):
+                    t = time.perf_counter()
+                    new = lt.process(self.recorder.slice)
+                    dt = time.perf_counter() - t
+                    self.bridge.live_notes.emit(new)
+                    self.bridge.status.emit(f"Наживо: шматок {lt.next_t0 - lt.HOP:.0f}-{lt.next_t0:.0f} с "
+                                            f"розпізнано за {dt:.2f} с, нот усього: {len(lt.notes)}")
+                else:
+                    time.sleep(0.05)
+        except Exception as e:
+            traceback.print_exc()
+            self.bridge.status.emit(f"Помилка розпізнавання наживо: {e}")
+
+    def stop_record(self):
+        self.timer.stop()
+        self.recorder.stop()
+        if self.live_thread:
+            self.live_thread.join(timeout=10)
+        self.rec_btn.setText("●  Старт")
+        self.level.setValue(0)
+        self.run_full_pass(self.wav_path, self.folder, "recording.wav",
+                           extra={"recording_sample_rate": self.recorder.sr,
+                                  "live_notes_count": len(self.notes)})
+
+    def tick(self):
+        t = self.recorder.seconds
+        self.time_lbl.setText(f"{int(t) // 60}:{int(t) % 60:02d}")
+        self.level.setValue(min(100, int(self.recorder.level * 400)))
+        self.roll.set_now(t)
+        bar = self.scroll.horizontalScrollBar()
+        bar.setValue(max(0, int(t * self.roll.px_per_sec) - self.scroll.viewport().width() + 100))
+
+    def on_live_notes(self, new):
+        self.notes.extend(new)
+        self.roll.add_notes(new)
+
+    # ---------------------------------------------------------------- повний прохід
+    def open_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Аудіофайл", "",
+                                              "Аудіо (*.wav *.flac *.ogg *.mp3);;Усі файли (*)")
+        if not path:
+            return
+        playback.stop()
+        self.apply_sensitivity()
+        src = Path(path)
+        self.folder = storage.new_session_dir(src.stem)
+        self.wav_path = self.folder / ("recording" + src.suffix.lower())
+        shutil.copy(src, self.wav_path)
+        self.roll.clear()
+        self.run_full_pass(self.wav_path, self.folder, src.name)
+
+    def run_full_pass(self, wav, folder, source, extra=None):
+        self.busy = True
+        self.update_buttons()
+        self.report.setHtml("<p><b>Розпізнаю весь запис і аналізую…</b> Це може зайняти від кількох "
+                            "секунд до хвилини.</p>")
+
+        def work():
+            try:
+                from improv.pipeline import process_file
+                notes, result, _, _, timing = process_file(wav, folder, source, extra)
+                self.bridge.finished.emit((notes, result, folder, timing))
+            except Exception as e:
+                traceback.print_exc()
+                self.bridge.finished.emit(e)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_finished(self, payload):
+        self.busy = False
+        if isinstance(payload, Exception):
+            self.update_buttons()
+            self.report.setHtml(f"<p style='color:red'>Помилка: {payload}</p>")
+            return
+        notes, result, folder, timing = payload
+        self.notes = notes
+        self.update_buttons()
+        self.roll.set_notes(notes, final=True)
+        self.roll.set_analysis(result)
+        self.scroll.horizontalScrollBar().setValue(0)
+        self.report.setHtml(self.report_html(result, folder, timing))
+        self.statusBar().showMessage(f"Збережено: {folder}")
+
+    def report_html(self, r, folder, timing):
+        if not r.get("notes_count"):
+            return "<p>Нот не знайдено. Перевірте мікрофон і рівень звуку.</p>"
+        h = [f"<h3>Аналіз</h3><p>Нот: <b>{r['notes_count']}</b>, тривалість {r['duration_sec']} с, "
+             f"діапазон {r['range'][0]} - {r['range'][1]}, у середньому {r['notes_per_sec']} нот/с.</p>"]
+        k = r.get("key")
+        if k:
+            h.append(f"<p><b>Тональність:</b> {k['key']} (впевненість {k['confidence']}; "
+                     f"інші варіанти: {', '.join(k['alternatives'])})</p>")
+        h.append(f"<p><b>Темп:</b> {r['tempo_bpm'] or 'не визначено'}"
+                 f"{' ударів/хв (оцінка)' if r['tempo_bpm'] else ''}</p>")
+        if r["top_chords"]:
+            items = ", ".join(f"{c['chord']} (×{c['times']}, {c['seconds']} с)" for c in r["top_chords"])
+            h.append(f"<p><b>Найчастіші акорди:</b> {items}</p>")
+        ph = r.get("phrases", [])
+        if ph:
+            h.append(f"<p><b>Фрази</b> (розділені паузами від 0.4 с): {len(ph)}; "
+                     + ", ".join(f"{p['start']}-{p['end']} с" for p in ph[:12])
+                     + (" …" if len(ph) > 12 else "") + "</p>")
+        if r["repeated_fragments"]:
+            h.append("<p><b>Повторювані фрагменти мелодії</b> (кольорові смуги під піано-ролом):</p><ul>")
+            for i, f in enumerate(r["repeated_fragments"]):
+                col = FRAG_COLORS[i % len(FRAG_COLORS)]
+                times = ", ".join(f"{t} с" for t in f["start_times"])
+                h.append(f"<li><span style='color:{col}'><b>{chr(65 + i)}</b></span>: "
+                         f"{f['length_notes']} нот ({' '.join(f['first_notes'])}), "
+                         f"звучить {f['count']}×: {times}</li>")
+            h.append("</ul>")
+        else:
+            h.append("<p><b>Повторюваних фрагментів</b> не знайдено.</p>")
+        h.append(f"<p style='color:#666'>Розпізнавання {timing['transcription_sec']} с, аналіз "
+                 f"{timing['analysis_sec']} с для {timing['audio_sec']} с звуку.<br>"
+                 f"Файли: {folder}</p>")
+        return "".join(h)
+
+    # ---------------------------------------------------------------- звук, папка
+    def play_audio(self):
+        if self.wav_path and self.wav_path.exists():
+            import librosa
+            y, sr = librosa.load(str(self.wav_path), sr=None, mono=True)
+            playback.play(y, sr)
+
+    def play_notes(self):
+        if self.notes:
+            playback.play(playback.synthesize(self.notes), playback.SYNTH_SR)
+
+    def open_folder(self):
+        target = self.folder or storage.SESSIONS_DIR
+        target.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def update_buttons(self):
+        rec = self.recorder.running
+        self.rec_btn.setEnabled(not self.busy)
+        self.open_btn.setEnabled(not rec and not self.busy)
+        self.device_box.setEnabled(not rec)
+        self.sens_box.setEnabled(not rec and not self.busy)
+        has = self.wav_path is not None and not rec and not self.busy
+        self.play_audio_btn.setEnabled(has)
+        self.play_notes_btn.setEnabled(has and bool(self.notes))
+
+    def closeEvent(self, e):
+        if self.recorder.running:
+            self.recorder.stop()
+        playback.stop()
+        e.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

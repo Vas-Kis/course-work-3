@@ -1,0 +1,65 @@
+# .gitignore для ImprovCapture
+# Кладеться в КОРІНЬ репозиторію (поруч з app.py).
+# Рядок з # на початку - коментар, Git його не читає.
+
+# 1. Віртуальне середовище Python (створює install_windows.bat)
+.venv/
+venv/
+env/
+
+# 2. Кеш Python (з'являється сам після запуску)
+__pycache__/
+*.py[cod]
+
+# 3. Ваші записи і результати аналізу
+# Застосунок кладе кожну сесію в папку sessions/
+# (recording.wav, notes.mid, analysis.json).
+sessions/
+
+# Будь-які інші аудіо- та MIDI-файли теж не комітимо...
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.m4a
+*.mid
+*.midi
+# ...КРІМ тестової п'єси з папки examples (вона потрібна для тестів у розділі 3)
+!examples/test_piece.mid
+!examples/test_piece_piano.wav
+!examples/test_piece_reverb_noise.wav
+
+# 4. Моделі, звукові шрифти, архіви
+# Модель Basic Pitch ставиться разом з pip у .venv, у репозиторії її не треба.
+*.onnx
+*.tflite
+*.h5
+*.pb
+*.sf2
+*.sf3
+*.zip
+*.7z
+*.rar
+
+# 5. Секрети
+.env
+.env.*
+*.key
+*.pem
+secrets.*
+
+# 6. Службові файли Windows і macOS
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# 7. Налаштування редакторів
+.vscode/
+.idea/
+
+# 8. Тимчасові файли
+*.log
+*.tmp
+~$*

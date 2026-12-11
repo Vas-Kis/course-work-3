@@ -1,4 +1,4 @@
-"""Прослуховування: запису і розпізнаних нот (простий синтезований звук)."""
+"""Прослуховування: запису і розпізнаних нот (простий синтезований звук) з відстеженням позиції."""
 from __future__ import annotations
 
 import numpy as np
@@ -29,12 +29,69 @@ def synthesize(notes, sr: int = SYNTH_SR) -> np.ndarray:
     return out
 
 
-def play(audio: np.ndarray, sr: int):
-    import sounddevice as sd
-    sd.stop()
-    sd.play(audio, sr)
+class Player:
+    """Відтворення через власний потік виводу, щоб знати, яка секунда звучить зараз."""
+
+    def __init__(self):
+        self.stream = None
+        self.audio = None
+        self.sr = 0
+        self.pos = 0
+        self.start_sec = 0.0
+
+    def play(self, audio: np.ndarray, sr: int, start_sec: float = 0.0):
+        import sounddevice as sd
+        self.stop()
+        self.audio = np.ascontiguousarray(audio, dtype=np.float32)
+        self.sr = sr
+        self.pos = min(len(self.audio), max(0, int(start_sec * sr)))
+        self.start_sec = self.pos / sr
+        self.stream = sd.OutputStream(samplerate=sr, channels=1, dtype="float32",
+                                      callback=self._callback)
+        self.stream.start()
+
+    def _callback(self, outdata, frames, _time, _status):
+        import sounddevice as sd
+        chunk = self.audio[self.pos: self.pos + frames]
+        outdata[: len(chunk), 0] = chunk
+        outdata[len(chunk):, 0] = 0
+        self.pos += len(chunk)
+        if len(chunk) < frames:
+            raise sd.CallbackStop
+
+    @property
+    def active(self) -> bool:
+        return self.stream is not None and self.stream.active
+
+    @property
+    def position(self) -> float:
+        """Секунда запису, яку зараз чути: відправлене в потік мінус затримка виводу."""
+        if self.stream is None or not self.sr:
+            return 0.0
+        t = self.pos / self.sr - (self.stream.latency or 0.0)
+        return max(self.start_sec, t)
+
+    @property
+    def length(self) -> float:
+        return len(self.audio) / self.sr if self.audio is not None and self.sr else 0.0
+
+    def stop(self):
+        if self.stream is not None:
+            self.stream.abort()
+            self.stream.close()
+            self.stream = None
+
+
+_player = Player()
+
+
+def player() -> Player:
+    return _player
+
+
+def play(audio: np.ndarray, sr: int, start_sec: float = 0.0):
+    _player.play(audio, sr, start_sec)
 
 
 def stop():
-    import sounddevice as sd
-    sd.stop()
+    _player.stop()

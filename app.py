@@ -17,8 +17,12 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout
                                QSplitter, QTextEdit, QVBoxLayout, QWidget)
 
 from improv import playback, storage
-from improv.pianoroll import FRAG_COLORS, KeyLabels, PianoRoll
+from improv.pianoroll import FRAG_COLORS, Keyboard, PianoRoll
 from improv.recorder import Recorder, default_input_device, input_devices
+
+
+FOLLOW_X = 90                # на скільки пікселів від лівого краю стоїть нерухома риска
+MODES = ["Ноти їдуть до риски", "Риска їде по нотах"]
 
 
 class Bridge(QObject):
@@ -44,6 +48,9 @@ class MainWindow(QMainWindow):
         self.notes = []
         self.live_thread = None
         self.busy = False
+        self.cursor = 0.0
+        self.play_src = None
+        self.playing = False
 
         # верхній рядок: мікрофон, кнопки
         self.device_box = QComboBox()
@@ -90,22 +97,31 @@ class MainWindow(QMainWindow):
         self.folder_btn = QPushButton("Відкрити папку з файлами")
         self.play_audio_btn.clicked.connect(self.play_audio)
         self.play_notes_btn.clicked.connect(self.play_notes)
-        self.stop_play_btn.clicked.connect(playback.stop)
+        self.stop_play_btn.clicked.connect(self.stop_playback)
+        self.mode_box = QComboBox()
+        self.mode_box.addItems(MODES)
+        self.mode_box.setToolTip("Як показувати місце, яке зараз звучить.\n"
+                                 "Клік по піано-ролу переносить туди початок відтворення.")
+        self.mode_box.currentIndexChanged.connect(self.on_mode_changed)
         self.folder_btn.clicked.connect(self.open_folder)
         row2 = QHBoxLayout()
         for b in (self.play_audio_btn, self.play_notes_btn, self.stop_play_btn, self.folder_btn):
             row2.addWidget(b)
         row2.addStretch(1)
+        row2.addWidget(QLabel("Вигляд:"))
+        row2.addWidget(self.mode_box)
 
         # піано-рол
         self.roll = PianoRoll()
+        self.roll.seek.connect(self.on_seek)
+        self.keys = Keyboard()
         self.scroll = QScrollArea()
         self.scroll.setWidget(self.roll)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setFixedHeight(self.roll.height() + 20)
         roll_row = QHBoxLayout()
         roll_row.setSpacing(0)
-        roll_row.addWidget(KeyLabels(), 0, Qt.AlignTop)
+        roll_row.addWidget(self.keys, 0, Qt.AlignTop)
         roll_row.addWidget(self.scroll, 1)
         roll_box = QWidget()
         roll_box.setLayout(roll_row)
@@ -134,6 +150,9 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.tick)
+        self.play_timer = QTimer(self)
+        self.play_timer.setInterval(30)
+        self.play_timer.timeout.connect(self.play_tick)
         self.update_buttons()
         self.statusBar().showMessage("Завантажую модель розпізнавання…")
         threading.Thread(target=self.preload, daemon=True).start()
@@ -154,7 +173,7 @@ class MainWindow(QMainWindow):
         set_sensitivity(self.sens_box.currentText())
 
     def start_record(self):
-        playback.stop()
+        self.stop_playback(reset=True)
         self.apply_sensitivity()
         self.folder = storage.new_session_dir()
         self.wav_path = self.folder / "recording.wav"
@@ -220,7 +239,7 @@ class MainWindow(QMainWindow):
                                               "Аудіо (*.wav *.flac *.ogg *.mp3);;Усі файли (*)")
         if not path:
             return
-        playback.stop()
+        self.stop_playback(reset=True)
         self.apply_sensitivity()
         src = Path(path)
         self.folder = storage.new_session_dir(src.stem)
@@ -265,6 +284,8 @@ class MainWindow(QMainWindow):
         self.update_buttons()
         self.roll.set_notes(notes, final=True)
         self.roll.set_analysis(result)
+        self.cursor = 0.0
+        self.play_src = None
         self.scroll.horizontalScrollBar().setValue(0)
         self.report.setHtml(self.report_html(result, folder, timing))
         self.statusBar().showMessage(f"Збережено: {folder}")
@@ -308,11 +329,76 @@ class MainWindow(QMainWindow):
         if self.wav_path and self.wav_path.exists():
             import librosa
             y, sr = librosa.load(str(self.wav_path), sr=None, mono=True)
-            playback.play(y, sr)
+            self.start_playback((y, sr))
 
     def play_notes(self):
         if self.notes:
-            playback.play(playback.synthesize(self.notes), playback.SYNTH_SR)
+            self.start_playback((playback.synthesize(self.notes), playback.SYNTH_SR))
+
+    def start_playback(self, src, start=None):
+        self.play_src = src
+        y, sr = src
+        t = self.cursor if start is None else start
+        if t >= len(y) / sr - 0.05:
+            t = 0.0
+        self.cursor = t
+        self.update_extra()
+        playback.play(y, sr, t)
+        self.playing = True
+        self.play_timer.start()
+
+    def stop_playback(self, reset=False):
+        if self.playing:
+            self.cursor = playback.player().position
+        playback.stop()
+        self.playing = False
+        self.play_timer.stop()
+        if reset:
+            self.cursor = 0.0
+            self.play_src = None
+            self.roll.set_play_t(None)
+            self.keys.set_active(())
+
+    def play_tick(self):
+        pl = playback.player()
+        if not pl.active:
+            self.playing = False
+            self.play_timer.stop()
+            self.cursor = 0.0
+            self.show_position(None)
+            return
+        self.show_position(pl.position)
+
+    def show_position(self, t):
+        self.roll.set_play_t(t)
+        self.keys.set_active(self.roll.active_pitches(t) if t is not None else ())
+        if t is None:
+            return
+        self.time_lbl.setText(f"{int(t) // 60}:{int(t) % 60:02d}")
+        bar = self.scroll.horizontalScrollBar()
+        x = int(t * self.roll.px_per_sec)
+        if self.mode_box.currentIndex() == 0:
+            bar.setValue(max(0, x - FOLLOW_X))
+        else:
+            rel = x - bar.value()
+            if rel < 0 or rel > self.scroll.viewport().width() - 40:
+                bar.setValue(max(0, x - 40))
+
+    def update_extra(self):
+        follow = self.mode_box.currentIndex() == 0
+        self.roll.set_extra_px(max(0, self.scroll.viewport().width() - FOLLOW_X) if follow else 0)
+
+    def on_mode_changed(self, _):
+        self.update_extra()
+        if self.roll.play_t is not None:
+            self.show_position(self.roll.play_t)
+
+    def on_seek(self, t):
+        self.cursor = t
+        if self.playing and self.play_src is not None:
+            self.start_playback(self.play_src, t)
+        else:
+            self.show_position(t)
 
     def open_folder(self):
         target = self.folder or storage.SESSIONS_DIR
@@ -332,7 +418,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         if self.recorder.running:
             self.recorder.stop()
-        playback.stop()
+        self.stop_playback()
         e.accept()
 
 

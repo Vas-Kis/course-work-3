@@ -4,7 +4,6 @@
 """
 from __future__ import annotations
 
-import shutil
 import sys
 import threading
 import time
@@ -46,7 +45,7 @@ class MainWindow(QMainWindow):
         self.live_thread = None
         self.busy = False
 
-        # --- верхній рядок: мікрофон, кнопки
+        # верхній рядок: мікрофон, кнопки
         self.device_box = QComboBox()
         for idx, name in input_devices():
             self.device_box.addItem(f"{idx}: {name}", idx)
@@ -84,7 +83,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.rec_btn)
         top.addWidget(self.open_btn)
 
-        # --- другий рядок: прослуховування, папка
+        # другий рядок: прослуховування, папка
         self.play_audio_btn = QPushButton("▶ Прослухати запис")
         self.play_notes_btn = QPushButton("▶ Прослухати ноти")
         self.stop_play_btn = QPushButton("■ Зупинити звук")
@@ -98,7 +97,7 @@ class MainWindow(QMainWindow):
             row2.addWidget(b)
         row2.addStretch(1)
 
-        # --- піано-рол
+        # піано-рол
         self.roll = PianoRoll()
         self.scroll = QScrollArea()
         self.scroll.setWidget(self.roll)
@@ -111,7 +110,7 @@ class MainWindow(QMainWindow):
         roll_box = QWidget()
         roll_box.setLayout(roll_row)
 
-        # --- панель аналізу
+        # панель аналізу
         self.report = QTextEdit()
         self.report.setReadOnly(True)
         self.report.setMinimumHeight(180)
@@ -144,7 +143,6 @@ class MainWindow(QMainWindow):
         get_model()
         self.bridge.status.emit("Готово. Сесії зберігаються в: " + str(storage.SESSIONS_DIR))
 
-    # ---------------------------------------------------------------- запис
     def toggle_record(self):
         if self.recorder.running:
             self.stop_record()
@@ -217,7 +215,6 @@ class MainWindow(QMainWindow):
         self.notes.extend(new)
         self.roll.add_notes(new)
 
-    # ---------------------------------------------------------------- повний прохід
     def open_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Аудіофайл", "",
                                               "Аудіо (*.wav *.flac *.ogg *.mp3);;Усі файли (*)")
@@ -227,10 +224,18 @@ class MainWindow(QMainWindow):
         self.apply_sensitivity()
         src = Path(path)
         self.folder = storage.new_session_dir(src.stem)
-        self.wav_path = self.folder / ("recording" + src.suffix.lower())
-        shutil.copy(src, self.wav_path)
+        try:
+            from improv.audio_import import import_audio
+            self.wav_path, imp = import_audio(src, self.folder)
+        except Exception as e:
+            traceback.print_exc()
+            self.report.setHtml(f"<p style='color:red'>Не вдалося відкрити файл: {e}</p>")
+            return
+        if imp.get("decode_warning"):
+            self.statusBar().showMessage(
+                f"Увага: кінець файлу пошкоджений, відкинуто {imp.get('dropped_tail_sec', '?')} с")
         self.roll.clear()
-        self.run_full_pass(self.wav_path, self.folder, src.name)
+        self.run_full_pass(self.wav_path, self.folder, src.name, {"import": imp})
 
     def run_full_pass(self, wav, folder, source, extra=None):
         self.busy = True
@@ -299,7 +304,6 @@ class MainWindow(QMainWindow):
                  f"Файли: {folder}</p>")
         return "".join(h)
 
-    # ---------------------------------------------------------------- звук, папка
     def play_audio(self):
         if self.wav_path and self.wav_path.exists():
             import librosa

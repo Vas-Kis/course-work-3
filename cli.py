@@ -50,9 +50,14 @@ def main():
     from improv.transcriber import set_sensitivity
     set_sensitivity(args.sensitivity)
     get_model()
+    from improv.audio_import import import_audio
     folder = storage.new_session_dir("cli")
-    notes, result, midi_path, json_path, timing = process_file(args.audio, folder)
-    report = {"timing": timing, "analysis": {k: v for k, v in result.items() if k != "chord_sequence"}}
+    wav, imp = import_audio(args.audio, folder)
+    args.audio = str(wav)
+    notes, result, midi_path, json_path, timing = process_file(args.audio, folder, imp["original_file"],
+                                                              {"import": imp})
+    report = {"import": imp, "timing": timing,
+              "analysis": {k: v for k, v in result.items() if k != "chord_sequence"}}
 
     if args.live:
         y, sr = librosa.load(args.audio, sr=44100, mono=True)

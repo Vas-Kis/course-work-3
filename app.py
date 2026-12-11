@@ -56,6 +56,8 @@ class MainWindow(QMainWindow):
         self.cursor = 0.0
         self.play_src = None
         self.playing = False
+        self.last_pass = None
+        self.reanalysis = False
         self.notes_audio = None
         self.manual_until = 0.0
 
@@ -68,12 +70,15 @@ class MainWindow(QMainWindow):
             i = self.device_box.findData(dflt)
             if i >= 0:
                 self.device_box.setCurrentIndex(i)
+        from improv.controls import ThresholdPanel
         from improv.transcriber import SENSITIVITY
-        self.sens_box = QComboBox()
-        self.sens_box.addItems(list(SENSITIVITY))
-        self.sens_box.setCurrentText("середня")
-        self.sens_box.setToolTip("Висока - ловить тихі ноти, але більше зайвих.\n"
-                                 "Низька - менше зайвих нот, але деякі тихі пропускає.")
+        self.thresholds = ThresholdPanel(*SENSITIVITY["середня"])
+        self.thresholds.changed.connect(self.on_sensitivity_changed)
+        self.reanalysis_timer = QTimer(self)
+        self.reanalysis_timer.setSingleShot(True)
+        self.reanalysis_timer.setInterval(400)
+        self.reanalysis_timer.timeout.connect(self.reanalyse)
+        self.reanalysis_pending = False
         self.rec_btn = QPushButton("●  Старт")
         self.rec_btn.setMinimumHeight(36)
         self.rec_btn.clicked.connect(self.toggle_record)
@@ -114,9 +119,8 @@ class MainWindow(QMainWindow):
         g.addWidget(self.open_btn)
         g.addWidget(self.folder_btn)
         recog = QGroupBox("Розпізнавання")
-        g = QHBoxLayout(recog)
-        g.addWidget(QLabel("Чутливість:"))
-        g.addWidget(self.sens_box, 1)
+        g = QVBoxLayout(recog)
+        g.addWidget(self.thresholds)
         play = QGroupBox("Відтворення")
         g = QVBoxLayout(play)
         g.addWidget(self.time_lbl)
@@ -194,8 +198,8 @@ class MainWindow(QMainWindow):
             self.start_record()
 
     def apply_sensitivity(self):
-        from improv.transcriber import set_sensitivity
-        set_sensitivity(self.sens_box.currentText())
+        from improv.transcriber import set_thresholds
+        set_thresholds(*self.thresholds.values())
 
     def start_record(self):
         self.stop_playback(reset=True)
@@ -279,7 +283,26 @@ class MainWindow(QMainWindow):
         self.roll.clear()
         self.run_full_pass(self.wav_path, self.folder, src.name, {"import": imp})
 
+    def on_sensitivity_changed(self):
+        """Уже розпізнаний запис розпізнається заново з новими порогами (вихід мережі береться з кешу).
+
+        Повзунок шле багато змін поспіль, тож перерахунок стартує через 0,4 с після останньої.
+        """
+        if self.last_pass is None or self.recorder.running:
+            return
+        self.reanalysis_timer.start()
+
+    def reanalyse(self):
+        if self.busy:
+            self.reanalysis_pending = True
+            return
+        self.stop_playback()
+        self.apply_sensitivity()
+        self.reanalysis = True
+        self.run_full_pass(*self.last_pass)
+
     def run_full_pass(self, wav, folder, source, extra=None):
+        self.last_pass = (wav, folder, source, extra)
         self.busy = True
         self.update_buttons()
         self.report.setHtml("<p><b>Розпізнаю весь запис і аналізую…</b> Це може зайняти від кількох "
@@ -298,7 +321,12 @@ class MainWindow(QMainWindow):
 
     def on_finished(self, payload):
         self.busy = False
+        if self.reanalysis_pending:
+            self.reanalysis_pending = False
+            self.reanalyse()
+            return
         if isinstance(payload, Exception):
+            self.reanalysis = False
             self.update_buttons()
             self.report.setHtml(f"<p style='color:red'>Помилка: {payload}</p>")
             return
@@ -309,10 +337,14 @@ class MainWindow(QMainWindow):
         self.update_buttons()
         self.roll.set_notes(notes, final=True)
         self.roll.set_analysis(result)
-        self.cursor = 0.0
         self.play_src = None
         self.notes_audio = None
-        self.scroll.horizontalScrollBar().setValue(0)
+        if self.reanalysis:
+            self.show_position(self.cursor)
+        else:
+            self.cursor = 0.0
+            self.scroll.horizontalScrollBar().setValue(0)
+        self.reanalysis = False
         self.report.setHtml(self.report_html(result, folder, timing))
         self.statusBar().showMessage(f"Збережено: {folder}")
 
@@ -473,7 +505,7 @@ class MainWindow(QMainWindow):
         self.rec_btn.setEnabled(not self.busy)
         self.open_btn.setEnabled(not rec and not self.busy)
         self.device_box.setEnabled(not rec)
-        self.sens_box.setEnabled(not rec and not self.busy)
+        self.thresholds.setEnabled(not rec)
         has = self.wav_path is not None and not rec and not self.busy
         self.play_audio_btn.setEnabled(has)
         self.play_notes_btn.setEnabled(has and bool(self.notes))

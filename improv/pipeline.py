@@ -12,14 +12,14 @@ ANALYSIS_SR = 22050
 
 def process_file(wav_path: str, folder, source_name: str | None = None, extra=None):
     t = time.perf_counter()
-    notes, _ = transcriber.transcribe_file(str(wav_path))
+    notes, _, cached = transcriber.transcribe_file(str(wav_path))
     t_tr = time.perf_counter() - t
     audio, sr = librosa.load(str(wav_path), sr=ANALYSIS_SR, mono=True)
     t = time.perf_counter()
     result = analysis.analyze(notes, audio, sr)
     t_an = time.perf_counter() - t
     timing = {"transcription_sec": round(t_tr, 2), "analysis_sec": round(t_an, 2),
-              "audio_sec": round(len(audio) / sr, 2)}
+              "audio_sec": round(len(audio) / sr, 2), "model_output_cached": cached}
     ex = {"timing": timing, "transcription_params": transcriber.params()}
     if extra:
         ex.update(extra)

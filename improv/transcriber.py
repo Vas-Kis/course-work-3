@@ -22,7 +22,9 @@ logging.getLogger().setLevel(logging.ERROR)
 warnings.filterwarnings("ignore", category=UserWarning)
 
 from basic_pitch import build_icassp_2022_model_path, FilenameSuffix  # noqa: E402
-from basic_pitch.inference import Model, predict  # noqa: E402
+from basic_pitch import note_creation as infer  # noqa: E402
+from basic_pitch.constants import AUDIO_SAMPLE_RATE, FFT_HOP  # noqa: E402
+from basic_pitch.inference import Model, predict, run_inference  # noqa: E402
 
 MODEL_PATH = build_icassp_2022_model_path(FilenameSuffix.onnx)
 
@@ -65,6 +67,11 @@ def get_model() -> Model:
 def set_sensitivity(name: str):
     global ONSET_THRESHOLD, FRAME_THRESHOLD
     ONSET_THRESHOLD, FRAME_THRESHOLD = SENSITIVITY[name]
+
+
+def set_thresholds(onset: float, frame: float):
+    global ONSET_THRESHOLD, FRAME_THRESHOLD
+    ONSET_THRESHOLD, FRAME_THRESHOLD = float(onset), float(frame)
 
 
 def params() -> dict:
@@ -111,11 +118,42 @@ def transcribe_array(audio: np.ndarray, sr: int, offset: float = 0.0) -> list[No
     return _events_to_notes(events, offset)
 
 
+# Вихід нейромережі для останнього файлу: зміна чутливості міняє лише пороги,
+# тож для повторного розпізнавання того самого файлу мережу запускати не треба.
+_cache = {"key": None, "output": None}
+
+
+def _file_key(path: str):
+    st = os.stat(path)
+    return os.path.abspath(path), st.st_size, st.st_mtime_ns
+
+
+def _notes_from_output(model_output):
+    min_note_len = int(np.round(MIN_NOTE_MS / 1000 * (AUDIO_SAMPLE_RATE / FFT_HOP)))
+    midi, events = infer.model_output_to_notes(
+        model_output,
+        onset_thresh=ONSET_THRESHOLD,
+        frame_thresh=FRAME_THRESHOLD,
+        min_note_len=min_note_len,
+        min_freq=PIANO_MIN_HZ,
+        max_freq=PIANO_MAX_HZ,
+        multiple_pitch_bends=False,
+        melodia_trick=True,
+    )
+    return midi, events
+
+
 def transcribe_file(path: str):
-    """Повний прохід по файлу. Повертає (список нот, об'єкт pretty_midi)."""
-    midi, events = _predict_path(path)
+    """Повний прохід по файлу. Повертає (список нот, об'єкт pretty_midi, чи взято вихід мережі з кешу)."""
+    key = _file_key(path)
+    cached = _cache["key"] == key
+    if not cached:
+        _cache["key"], _cache["output"] = None, None
+        _cache["output"] = run_inference(path, get_model())
+        _cache["key"] = key
+    midi, events = _notes_from_output(_cache["output"])
     notes = sorted(_events_to_notes(events), key=lambda n: (n.start, n.pitch))
-    return notes, midi
+    return notes, midi, cached
 
 
 class LiveTranscriber:

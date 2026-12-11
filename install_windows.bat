@@ -14,6 +14,8 @@ py -3.12 -m venv .venv
 if errorlevel 1 goto fail
 .venv\Scripts\python -m pip install --no-deps basic-pitch==0.4.0
 if errorlevel 1 goto fail
+.venv\Scripts\python -m pip install --no-deps tinysoundfont==0.3.7
+if errorlevel 1 goto fail
 echo.
 echo === Готово! Тепер запускайте run_windows.bat ===
 pause

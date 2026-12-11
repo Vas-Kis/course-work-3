@@ -51,6 +51,7 @@ class MainWindow(QMainWindow):
         self.cursor = 0.0
         self.play_src = None
         self.playing = False
+        self.notes_audio = None
 
         # верхній рядок: мікрофон, кнопки
         self.device_box = QComboBox()
@@ -286,6 +287,7 @@ class MainWindow(QMainWindow):
         self.roll.set_analysis(result)
         self.cursor = 0.0
         self.play_src = None
+        self.notes_audio = None
         self.scroll.horizontalScrollBar().setValue(0)
         self.report.setHtml(self.report_html(result, folder, timing))
         self.statusBar().showMessage(f"Збережено: {folder}")
@@ -332,8 +334,15 @@ class MainWindow(QMainWindow):
             self.start_playback((y, sr))
 
     def play_notes(self):
-        if self.notes:
-            self.start_playback((playback.synthesize(self.notes), playback.SYNTH_SR))
+        if not self.notes:
+            return
+        if self.notes_audio is None:
+            self.statusBar().showMessage("Готую звук нот…")
+            QApplication.processEvents()
+            y, sr, source = playback.render_piano(self.notes)
+            self.notes_audio = (y, sr)
+            self.statusBar().showMessage("Звук нот: " + source)
+        self.start_playback(self.notes_audio)
 
     def start_playback(self, src, start=None):
         self.play_src = src

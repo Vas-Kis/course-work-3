@@ -1,9 +1,75 @@
 """Прослуховування: запису і розпізнаних нот (простий синтезований звук) з відстеженням позиції."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 SYNTH_SR = 22050
+PIANO_SR = 44100
+SOUNDFONT_DIR = Path(__file__).resolve().parent.parent / "soundfonts"
+
+
+def find_soundfont() -> Path | None:
+    """Перший .sf2 з папки soundfonts; якщо там порожньо - TimGM6mb.sf2, що йде разом з pretty_midi."""
+    own = sorted(SOUNDFONT_DIR.glob("*.sf2")) if SOUNDFONT_DIR.is_dir() else []
+    if own:
+        return own[0]
+    try:
+        import pretty_midi
+        bundled = Path(pretty_midi.__file__).parent / "TimGM6mb.sf2"
+        return bundled if bundled.exists() else None
+    except ImportError:
+        return None
+
+
+def render_piano(notes, sr: int = PIANO_SR):
+    """Звук нот із фортепіанного SoundFont. Повертає (звук, частота, опис джерела).
+
+    Якщо tinysoundfont не встановлено або SoundFont не знайдено, повертає простий синтез.
+    """
+    sf_path = find_soundfont()
+    try:
+        import tinysoundfont
+    except ImportError:
+        tinysoundfont = None
+    if tinysoundfont is None or sf_path is None or not notes:
+        why = "немає бібліотеки tinysoundfont" if tinysoundfont is None else "немає файлу .sf2"
+        return synthesize(notes), SYNTH_SR, f"простий синтез ({why})"
+
+    synth = tinysoundfont.Synth(samplerate=sr)
+    sfid = synth.sfload(str(sf_path))
+    synth.program_select(0, sfid, 0, 0)
+
+    events = []
+    for n in notes:
+        events.append((n.start, 1, n.pitch, int(max(1, min(127, n.velocity)))))
+        events.append((max(n.end, n.start + 0.05), 0, n.pitch, 0))
+    events.sort(key=lambda e: (e[0], e[1]))
+    total = int((events[-1][0] + 2.0) * sr)
+
+    out = np.zeros(total, dtype=np.float32)
+    pos = 0
+    sounding = {}
+    for t, on, pitch, vel in events + [(total / sr, -1, 0, 0)]:
+        target = min(total, int(t * sr))
+        if target > pos:
+            buf = np.frombuffer(synth.generate(target - pos), dtype=np.float32)
+            out[pos:target] = buf.reshape(-1, 2).mean(axis=1)
+            pos = target
+        if on == 1:
+            if sounding.get(pitch, 0) > 0:
+                synth.noteoff(0, pitch)
+            synth.noteon(0, pitch, vel)
+            sounding[pitch] = sounding.get(pitch, 0) + 1
+        elif on == 0 and sounding.get(pitch, 0) > 0:
+            sounding[pitch] -= 1
+            if sounding[pitch] == 0:
+                synth.noteoff(0, pitch)
+    peak = float(np.max(np.abs(out))) if len(out) else 0.0
+    if peak > 0:
+        out *= 0.9 / peak
+    return out, sr, f"SoundFont {sf_path.name}"
 
 
 def synthesize(notes, sr: int = SYNTH_SR) -> np.ndarray:

@@ -11,5 +11,6 @@ $PY -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m pip install --no-deps basic-pitch==0.4.0
+.venv/bin/python -m pip install --no-deps tinysoundfont==0.3.7
 echo
 echo "=== Готово! Тепер запускайте:  bash run_mac_linux.sh ==="

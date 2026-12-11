@@ -13,6 +13,8 @@ BLACK = {1, 3, 6, 8, 10}
 FRAG_COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4"]
 ACTIVE = "#ffb000"
 PLAYHEAD = "#2ca02c"
+MIN_PPS, MAX_PPS = 10, 800   # межі масштабу, пікселів на секунду
+ZOOM_STEP = 1.15             # у скільки разів змінюється масштаб за один крок колеса
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
@@ -60,6 +62,7 @@ class Keyboard(QWidget):
 
 class PianoRoll(QWidget):
     seek = Signal(float)
+    panned = Signal()
 
     def __init__(self):
         super().__init__()
@@ -70,7 +73,14 @@ class PianoRoll(QWidget):
         self.chords = []         # [{"start","end","chord"}]
         self.fragments = []      # результат analysis.repeated_fragments
         self.play_t = None       # позиція відтворення (зелена лінія), None - не показувати
-        self.extra_px = 0        # запас праворуч, щоб у режимі «ноти їдуть до риски» дійти до кінця
+        self.pad_left = 0        # відступ зліва і запас праворуч: у режимі «ноти їдуть до риски»
+        self.pad_right = 0       # нуль секунд стоїть під рискою, а кінець запису може до неї доїхати
+        self.area = None
+        self.zoom_anchor = None  # якщо задано, масштаб тримає на місці цю точку, а не точку під курсором
+        self._press = None
+        self._dragging = False
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.OpenHandCursor)
         self.setFixedHeight(TOP + (HIGH - LOW + 1) * KEY_H + BOTTOM)
         self._resize()
 
@@ -85,12 +95,94 @@ class PianoRoll(QWidget):
         return max(end, self.now, 10.0)
 
     def _resize(self):
-        self.setFixedWidth(int((self.duration() + 2) * self.px_per_sec) + self.extra_px)
+        self.setFixedWidth(int((self.duration() + 2) * self.px_per_sec) + self.pad_left + self.pad_right)
 
-    def set_extra_px(self, px):
-        if px != self.extra_px:
-            self.extra_px = px
+    def set_padding(self, left, right):
+        if (left, right) != (self.pad_left, self.pad_right):
+            self.pad_left, self.pad_right = left, right
             self._resize()
+            self.update()
+
+    def x_of(self, t):
+        return int(t * self.px_per_sec) + self.pad_left
+
+    def t_of(self, x):
+        return max(0.0, (x - self.pad_left) / self.px_per_sec)
+
+    def attach(self, area):
+        """Прив'язка до QScrollArea, щоб стрічку можна було рухати й масштабувати прямо на ній."""
+        self.area = area
+
+    def _bar(self):
+        return self.area.horizontalScrollBar()
+
+    def _set_scroll(self, value):
+        bar = self._bar()
+        bar.setRange(0, max(0, self.width() - self.area.viewport().width()))
+        bar.setValue(int(value))
+        self.panned.emit()
+
+    def scroll_by(self, dx):
+        self._set_scroll(self._bar().value() + dx)
+
+    def zoom(self, factor, anchor=None):
+        """Масштаб по часу; точка під anchor (пікселі від лівого краю видимої частини) лишається на місці."""
+        if self.area is None:
+            return
+        vw = self.area.viewport().width()
+        if self.zoom_anchor is not None:
+            anchor = self.zoom_anchor
+        elif anchor is None:
+            anchor = vw / 2
+        t = self.t_of(self._bar().value() + anchor)
+        new = min(MAX_PPS, max(MIN_PPS, self.px_per_sec * factor))
+        if new == self.px_per_sec:
+            return
+        self.px_per_sec = new
+        self._resize()
+        self.update()
+        bar = self._bar()
+        bar.setRange(0, max(0, self.width() - vw))
+        bar.setValue(int(self.x_of(t) - anchor))
+
+    def wheelEvent(self, ev):
+        if self.area is None:
+            return super().wheelEvent(ev)
+        d = ev.angleDelta()
+        if ev.modifiers() & Qt.ControlModifier:
+            if d.y():
+                self.zoom(ZOOM_STEP ** (d.y() / 120), ev.position().x() - self._bar().value())
+        else:
+            delta = d.x() or d.y()
+            self.scroll_by(-delta / 120 * self.area.viewport().width() * 0.1)
+        ev.accept()
+
+    def keyPressEvent(self, ev):
+        if self.area is None:
+            return super().keyPressEvent(ev)
+        vw = self.area.viewport().width()
+        key, ctrl = ev.key(), bool(ev.modifiers() & Qt.ControlModifier)
+        if ctrl and key in (Qt.Key_Plus, Qt.Key_Equal):
+            self.zoom(1.25)
+        elif ctrl and key == Qt.Key_Minus:
+            self.zoom(0.8)
+        elif ctrl and key == Qt.Key_0:
+            self.zoom(80 / self.px_per_sec)
+        elif key == Qt.Key_Left:
+            self.scroll_by(-vw * 0.1)
+        elif key == Qt.Key_Right:
+            self.scroll_by(vw * 0.1)
+        elif key == Qt.Key_PageUp:
+            self.scroll_by(-vw * 0.9)
+        elif key == Qt.Key_PageDown:
+            self.scroll_by(vw * 0.9)
+        elif key == Qt.Key_Home:
+            self._set_scroll(0)
+        elif key == Qt.Key_End:
+            self._set_scroll(self.width())
+        else:
+            return super().keyPressEvent(ev)
+        ev.accept()
 
     def set_play_t(self, t):
         self.play_t = t
@@ -100,8 +192,28 @@ class PianoRoll(QWidget):
         return {n.pitch for n in self.notes if n.start <= t < n.end}
 
     def mousePressEvent(self, ev):
-        if ev.button() == Qt.LeftButton and self.final:
-            self.seek.emit(max(0.0, ev.position().x() / self.px_per_sec))
+        if ev.button() == Qt.LeftButton and self.area is not None:
+            self._press = (ev.globalPosition().x(), self._bar().value())
+            self._dragging = False
+        self.setFocus()
+
+    def mouseMoveEvent(self, ev):
+        if self._press is None or not ev.buttons() & Qt.LeftButton:
+            return
+        dx = ev.globalPosition().x() - self._press[0]
+        if not self._dragging and abs(dx) > 4:
+            self._dragging = True
+            self.setCursor(Qt.ClosedHandCursor)
+        if self._dragging:
+            self._set_scroll(self._press[1] - dx)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        if not self._dragging and self.final:
+            self.seek.emit(self.t_of(ev.position().x()))
+        self._press, self._dragging = None, False
+        self.setCursor(Qt.OpenHandCursor)
 
     def set_notes(self, notes, final=False):
         self.notes, self.final = list(notes), final
@@ -125,7 +237,8 @@ class PianoRoll(QWidget):
 
     def paintEvent(self, ev):
         p = QPainter(self)
-        r = ev.rect()
+        p.translate(self.pad_left, 0)
+        r = ev.rect().translated(-self.pad_left, 0)
         pps = self.px_per_sec
         # фон: рядки білих і чорних клавіш
         for m in range(LOW, HIGH + 1):
@@ -137,9 +250,11 @@ class PianoRoll(QWidget):
         # сітка секунд і шкала часу
         bottom = y_of(LOW) + KEY_H
         p.setFont(QFont("Sans", 7))
-        first, last = int(r.left() / pps), int(r.right() / pps) + 1
+        first, last = max(0, int(r.left() / pps)), int(r.right() / pps) + 1
         for s in range(first, last + 1):
-            x = s * pps
+            x = int(s * pps)
+            if s % 5 and pps < 20:
+                continue
             p.setPen(QColor("#d0d0d0") if s % 5 else QColor("#a0a0a0"))
             p.drawLine(x, TOP, x, bottom)
             if s % 5 == 0:

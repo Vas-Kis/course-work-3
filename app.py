@@ -52,6 +52,7 @@ class MainWindow(QMainWindow):
         self.play_src = None
         self.playing = False
         self.notes_audio = None
+        self.manual_until = 0.0
 
         # верхній рядок: мікрофон, кнопки
         self.device_box = QComboBox()
@@ -115,9 +116,11 @@ class MainWindow(QMainWindow):
         # піано-рол
         self.roll = PianoRoll()
         self.roll.seek.connect(self.on_seek)
+        self.roll.panned.connect(self.on_panned)
         self.keys = Keyboard()
         self.scroll = QScrollArea()
         self.scroll.setWidget(self.roll)
+        self.roll.attach(self.scroll)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setFixedHeight(self.roll.height() + 20)
         roll_row = QHBoxLayout()
@@ -154,6 +157,10 @@ class MainWindow(QMainWindow):
         self.play_timer = QTimer(self)
         self.play_timer.setInterval(30)
         self.play_timer.timeout.connect(self.play_tick)
+        self.seek_timer = QTimer(self)
+        self.seek_timer.setSingleShot(True)
+        self.seek_timer.setInterval(150)
+        self.seek_timer.timeout.connect(lambda: self.on_seek(self.cursor))
         self.update_buttons()
         self.statusBar().showMessage("Завантажую модель розпізнавання…")
         threading.Thread(target=self.preload, daemon=True).start()
@@ -229,7 +236,7 @@ class MainWindow(QMainWindow):
         self.level.setValue(min(100, int(self.recorder.level * 400)))
         self.roll.set_now(t)
         bar = self.scroll.horizontalScrollBar()
-        bar.setValue(max(0, int(t * self.roll.px_per_sec) - self.scroll.viewport().width() + 100))
+        bar.setValue(max(0, self.roll.x_of(t) - self.scroll.viewport().width() + 100))
 
     def on_live_notes(self, new):
         self.notes.extend(new)
@@ -351,7 +358,6 @@ class MainWindow(QMainWindow):
         if t >= len(y) / sr - 0.05:
             t = 0.0
         self.cursor = t
-        self.update_extra()
         playback.play(y, sr, t)
         self.playing = True
         self.play_timer.start()
@@ -376,33 +382,64 @@ class MainWindow(QMainWindow):
             self.cursor = 0.0
             self.show_position(None)
             return
-        self.show_position(pl.position)
+        scrubbing = self.follow_mode() and time.monotonic() < self.manual_until
+        self.show_position(self.cursor if scrubbing else pl.position)
 
-    def show_position(self, t):
+    def follow_mode(self):
+        return self.mode_box.currentIndex() == 0
+
+    def show_position(self, t, scroll=True):
         self.roll.set_play_t(t)
         self.keys.set_active(self.roll.active_pitches(t) if t is not None else ())
         if t is None:
             return
         self.time_lbl.setText(f"{int(t) // 60}:{int(t) % 60:02d}")
+        if not scroll or time.monotonic() < self.manual_until:
+            return
         bar = self.scroll.horizontalScrollBar()
-        x = int(t * self.roll.px_per_sec)
-        if self.mode_box.currentIndex() == 0:
+        x = self.roll.x_of(t)
+        if self.follow_mode():
             bar.setValue(max(0, x - FOLLOW_X))
         else:
             rel = x - bar.value()
             if rel < 0 or rel > self.scroll.viewport().width() - 40:
                 bar.setValue(max(0, x - 40))
 
-    def update_extra(self):
-        follow = self.mode_box.currentIndex() == 0
-        self.roll.set_extra_px(max(0, self.scroll.viewport().width() - FOLLOW_X) if follow else 0)
+    def update_padding(self):
+        if self.follow_mode():
+            self.roll.set_padding(FOLLOW_X, max(0, self.scroll.viewport().width() - FOLLOW_X))
+            self.roll.zoom_anchor = FOLLOW_X
+        else:
+            self.roll.set_padding(0, 0)
+            self.roll.zoom_anchor = None
 
     def on_mode_changed(self, _):
-        self.update_extra()
+        self.manual_until = 0.0
+        self.update_padding()
         if self.roll.play_t is not None:
             self.show_position(self.roll.play_t)
 
+    def on_panned(self):
+        """Стрічку посунули колесом, мишею чи клавішами.
+
+        У режимі «Ноти їдуть до риски» риска нерухома, тож рух стрічки = перемотка: під рискою
+        опиняється інша секунда. В іншому режимі просто на кілька секунд вимикається автопрокрутка.
+        """
+        follow = self.follow_mode()
+        self.manual_until = time.monotonic() + (0.4 if follow else 3.0)
+        if not follow or not self.roll.final:
+            return
+        self.cursor = self.roll.t_of(self.scroll.horizontalScrollBar().value() + FOLLOW_X)
+        self.show_position(self.cursor, scroll=False)
+        if self.playing:
+            self.seek_timer.start()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.update_padding()
+
     def on_seek(self, t):
+        self.manual_until = 0.0
         self.cursor = t
         if self.playing and self.play_src is not None:
             self.start_playback(self.play_src, t)

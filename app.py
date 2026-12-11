@@ -12,8 +12,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel,
-                               QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea,
                                QSplitter, QTextEdit, QVBoxLayout, QWidget)
 
 from improv import playback, storage
@@ -23,6 +23,11 @@ from improv.recorder import Recorder, default_input_device, input_devices
 
 FOLLOW_X = 90                # на скільки пікселів від лівого краю стоїть нерухома риска
 MODES = ["Ноти їдуть до риски", "Риска їде по нотах"]
+
+
+def fmt_time(t):
+    t = int(max(0.0, t))
+    return f"{t // 60}:{t % 60:02d}"
 
 
 class Bridge(QObject):
@@ -36,7 +41,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ImprovCapture - запис і аналіз імпровізацій")
-        self.resize(1200, 880)
+        self.resize(1300, 880)
         self.bridge = Bridge()
         self.bridge.live_notes.connect(self.on_live_notes)
         self.bridge.finished.connect(self.on_finished)
@@ -72,31 +77,21 @@ class MainWindow(QMainWindow):
         self.rec_btn = QPushButton("●  Старт")
         self.rec_btn.setMinimumHeight(36)
         self.rec_btn.clicked.connect(self.toggle_record)
-        self.open_btn = QPushButton("Відкрити аудіофайл…")
+        self.open_btn = QPushButton("Імпортувати аудіофайл…")
         self.open_btn.clicked.connect(self.open_file)
-        self.level = QProgressBar()
-        self.level.setRange(0, 100)
-        self.level.setTextVisible(False)
-        self.level.setFixedWidth(120)
-        self.time_lbl = QLabel("0:00")
-        self.time_lbl.setMinimumWidth(50)
+        self.total_sec = 0.0
+        self.time_lbl = QLabel("0:00/0:00")
+        self.time_lbl.setAlignment(Qt.AlignCenter)
+        self.time_lbl.setToolTip("Момент під рискою / тривалість усього запису")
+        f = self.time_lbl.font()
+        f.setPointSizeF(f.pointSizeF() * 1.6)
+        self.time_lbl.setFont(f)
 
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Мікрофон:"))
-        top.addWidget(self.device_box, 1)
-        top.addWidget(QLabel("Рівень:"))
-        top.addWidget(self.level)
-        top.addWidget(self.time_lbl)
-        top.addWidget(QLabel("Чутливість:"))
-        top.addWidget(self.sens_box)
-        top.addWidget(self.rec_btn)
-        top.addWidget(self.open_btn)
-
-        # другий рядок: прослуховування, папка
+        # прослуховування, папка, вигляд
         self.play_audio_btn = QPushButton("▶ Прослухати запис")
         self.play_notes_btn = QPushButton("▶ Прослухати ноти")
         self.stop_play_btn = QPushButton("■ Зупинити звук")
-        self.folder_btn = QPushButton("Відкрити папку з файлами")
+        self.folder_btn = QPushButton("Відкрити папку аналізу")
         self.play_audio_btn.clicked.connect(self.play_audio)
         self.play_notes_btn.clicked.connect(self.play_notes)
         self.stop_play_btn.clicked.connect(self.stop_playback)
@@ -106,12 +101,35 @@ class MainWindow(QMainWindow):
                                  "Клік по піано-ролу переносить туди початок відтворення.")
         self.mode_box.currentIndexChanged.connect(self.on_mode_changed)
         self.folder_btn.clicked.connect(self.open_folder)
-        row2 = QHBoxLayout()
-        for b in (self.play_audio_btn, self.play_notes_btn, self.stop_play_btn, self.folder_btn):
-            row2.addWidget(b)
-        row2.addStretch(1)
-        row2.addWidget(QLabel("Вигляд:"))
-        row2.addWidget(self.mode_box)
+        side = QVBoxLayout()
+        side.setContentsMargins(0, 0, 6, 0)
+        live = QGroupBox("Запис наживо")
+        g = QVBoxLayout(live)
+        g.addWidget(QLabel("Мікрофон:"))
+        g.addWidget(self.device_box)
+        self.rec_btn.setMinimumHeight(40)
+        g.addWidget(self.rec_btn)
+        files = QGroupBox("Аудіофайл")
+        g = QVBoxLayout(files)
+        g.addWidget(self.open_btn)
+        g.addWidget(self.folder_btn)
+        recog = QGroupBox("Розпізнавання")
+        g = QHBoxLayout(recog)
+        g.addWidget(QLabel("Чутливість:"))
+        g.addWidget(self.sens_box, 1)
+        play = QGroupBox("Відтворення")
+        g = QVBoxLayout(play)
+        g.addWidget(self.time_lbl)
+        for b in (self.play_audio_btn, self.play_notes_btn, self.stop_play_btn):
+            g.addWidget(b)
+        g.addWidget(QLabel("Вигляд:"))
+        g.addWidget(self.mode_box)
+        for box in (live, files, recog, play):
+            side.addWidget(box)
+        side.addStretch(1)
+        side_box = QWidget()
+        side_box.setLayout(side)
+        side_box.setFixedWidth(250)
 
         # піано-рол
         self.roll = PianoRoll()
@@ -143,9 +161,8 @@ class MainWindow(QMainWindow):
         split.addWidget(self.report)
         split.setStretchFactor(1, 1)
 
-        lay = QVBoxLayout()
-        lay.addLayout(top)
-        lay.addLayout(row2)
+        lay = QHBoxLayout()
+        lay.addWidget(side_box)
         lay.addWidget(split, 1)
         central = QWidget()
         central.setLayout(lay)
@@ -225,15 +242,13 @@ class MainWindow(QMainWindow):
         if self.live_thread:
             self.live_thread.join(timeout=10)
         self.rec_btn.setText("●  Старт")
-        self.level.setValue(0)
         self.run_full_pass(self.wav_path, self.folder, "recording.wav",
                            extra={"recording_sample_rate": self.recorder.sr,
                                   "live_notes_count": len(self.notes)})
 
     def tick(self):
         t = self.recorder.seconds
-        self.time_lbl.setText(f"{int(t) // 60}:{int(t) % 60:02d}")
-        self.level.setValue(min(100, int(self.recorder.level * 400)))
+        self.time_lbl.setText(f"{fmt_time(t)}/{fmt_time(t)}")
         self.roll.set_now(t)
         bar = self.scroll.horizontalScrollBar()
         bar.setValue(max(0, self.roll.x_of(t) - self.scroll.viewport().width() + 100))
@@ -289,6 +304,8 @@ class MainWindow(QMainWindow):
             return
         notes, result, folder, timing = payload
         self.notes = notes
+        self.total_sec = timing.get("audio_sec") or result.get("duration_sec") or 0.0
+        self.time_lbl.setText(f"{fmt_time(0)}/{fmt_time(self.total_sec)}")
         self.update_buttons()
         self.roll.set_notes(notes, final=True)
         self.roll.set_analysis(result)
@@ -329,7 +346,7 @@ class MainWindow(QMainWindow):
             h.append("</ul>")
         else:
             h.append("<p><b>Повторюваних фрагментів</b> не знайдено.</p>")
-        h.append(f"<p style='color:#666'>Розпізнавання {timing['transcription_sec']} с, аналіз "
+        h.append(f"<p style='color:#888'>Розпізнавання {timing['transcription_sec']} с, аналіз "
                  f"{timing['analysis_sec']} с для {timing['audio_sec']} с звуку.<br>"
                  f"Файли: {folder}</p>")
         return "".join(h)
@@ -391,9 +408,9 @@ class MainWindow(QMainWindow):
     def show_position(self, t, scroll=True):
         self.roll.set_play_t(t)
         self.keys.set_active(self.roll.active_pitches(t) if t is not None else ())
+        self.time_lbl.setText(f"{fmt_time(t or 0.0)}/{fmt_time(self.total_sec)}")
         if t is None:
             return
-        self.time_lbl.setText(f"{int(t) // 60}:{int(t) % 60:02d}")
         if not scroll or time.monotonic() < self.manual_until:
             return
         bar = self.scroll.horizontalScrollBar()

@@ -26,7 +26,7 @@
 
 ## Структура
 ```
-app.py                 вікно програми (PySide6)
+app.py                 вікно програми (PySide6): бічна панель з групами кнопок, піано-рол, аналіз
 cli.py                 те саме без вікна + оцінка точності (для експериментів)
 improv/recorder.py     запис з мікрофона (sounddevice -> soundfile)
 improv/transcriber.py  Basic Pitch (ONNX), режим «наживо» і повний прохід

@@ -240,6 +240,7 @@ class PianoRoll(QWidget):
         p.translate(self.pad_left, 0)
         r = ev.rect().translated(-self.pad_left, 0)
         pps = self.px_per_sec
+        p.fillRect(r.left(), r.top(), r.width(), r.height(), QColor("#fbfbfb"))
         # фон: рядки білих і чорних клавіш
         for m in range(LOW, HIGH + 1):
             p.fillRect(r.left(), y_of(m), r.width(), KEY_H,

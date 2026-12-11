@@ -72,5 +72,13 @@ class ThresholdPanel(QWidget):
         self.onset.changed.connect(lambda _: self.changed.emit())
         self.frame.changed.connect(lambda _: self.changed.emit())
 
+    def set_values(self, onset: float, frame: float):
+        """Ставить пороги без сигналу changed (перерахунок запускає той, хто викликав)."""
+        for row, v in ((self.onset, onset), (self.frame, frame)):
+            for w, val in ((row.slider, round(v * 100)), (row.spin, v)):
+                w.blockSignals(True)
+                w.setValue(val)
+                w.blockSignals(False)
+
     def values(self) -> tuple[float, float]:
         return self.onset.value(), self.frame.value()

@@ -10,7 +10,8 @@ from . import analysis, storage, transcriber
 ANALYSIS_SR = 22050
 
 
-def process_file(wav_path: str, folder, source_name: str | None = None, extra=None):
+def analyse_file(wav_path: str, source_name: str | None = None, extra=None):
+    """Розпізнає й аналізує, нічого не записуючи. Повертає (ноти, аналіз, час, дані для save)."""
     t = time.perf_counter()
     notes, _, cached = transcriber.transcribe_file(str(wav_path))
     t_tr = time.perf_counter() - t
@@ -23,5 +24,16 @@ def process_file(wav_path: str, folder, source_name: str | None = None, extra=No
     ex = {"timing": timing, "transcription_params": transcriber.params()}
     if extra:
         ex.update(extra)
-    midi_path, json_path = storage.save_session(folder, notes, result, source_name or str(wav_path), sr, ex)
+    return notes, result, timing, (source_name or str(wav_path), sr, ex)
+
+
+def save(folder, notes, result, save_args):
+    """Записує notes.mid і analysis.json. Повертає їхні шляхи."""
+    source, sr, ex = save_args
+    return storage.save_session(folder, notes, result, source, sr, ex)
+
+
+def process_file(wav_path: str, folder, source_name: str | None = None, extra=None):
+    notes, result, timing, save_args = analyse_file(wav_path, source_name, extra)
+    midi_path, json_path = save(folder, notes, result, save_args)
     return notes, result, midi_path, json_path, timing

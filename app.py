@@ -79,6 +79,17 @@ class MainWindow(QMainWindow):
         self.reanalysis_timer.setInterval(400)
         self.reanalysis_timer.timeout.connect(self.reanalyse)
         self.reanalysis_pending = False
+        self.history = []
+        self.history_box = QComboBox()
+        self.history_box.setToolTip("Три останні розпізнавання цього запису: час · onset/frame · кількість нот.\n"
+                                    "✓ - варіант, збережений у файли. Виберіть рядок, щоб повернути ці пороги.")
+        self.history_box.activated.connect(self.on_history_chosen)
+        self.save_btn = QPushButton("Зберегти аналіз")
+        self.save_btn.setToolTip("Записати notes.mid і analysis.json з поточними порогами в папку аналізу")
+        self.save_btn.clicked.connect(self.save_analysis)
+        self.current = None
+        self.unsaved = False
+        self.saved_params = None
         self.rec_btn = QPushButton("●  Старт")
         self.rec_btn.setMinimumHeight(36)
         self.rec_btn.clicked.connect(self.toggle_record)
@@ -121,6 +132,9 @@ class MainWindow(QMainWindow):
         recog = QGroupBox("Розпізнавання")
         g = QVBoxLayout(recog)
         g.addWidget(self.thresholds)
+        g.addWidget(QLabel("Останні варіанти:"))
+        g.addWidget(self.history_box)
+        g.addWidget(self.save_btn)
         play = QGroupBox("Відтворення")
         g = QVBoxLayout(play)
         g.addWidget(self.time_lbl)
@@ -301,18 +315,66 @@ class MainWindow(QMainWindow):
         self.reanalysis = True
         self.run_full_pass(*self.last_pass)
 
+    def on_history_chosen(self, i):
+        if 0 <= i < len(self.history):
+            h = self.history[i]
+            self.thresholds.set_values(h["onset"], h["frame"])
+            self.reanalysis_timer.stop()
+            self.reanalyse()
+
+    def remember(self, result):
+        from improv.transcriber import params
+        pr = params()
+        entry = {"onset": pr["onset_threshold"], "frame": pr["frame_threshold"],
+                 "notes": result.get("notes_count", 0), "time": time.strftime("%H:%M")}
+        self.history = [h for h in self.history if (h["onset"], h["frame"]) != (entry["onset"], entry["frame"])]
+        self.history = [entry] + self.history[:2]
+        self.fill_history()
+
+    def fill_history(self):
+        self.history_box.clear()
+        for h in self.history:
+            mark = "  ✓" if (h["onset"], h["frame"]) == self.saved_params else ""
+            self.history_box.addItem(f"{h['time']} · {h['onset']:.2f}/{h['frame']:.2f} · {h['notes']} нот{mark}")
+        self.history_box.setCurrentIndex(0)
+
+    def save_analysis(self):
+        if self.current is None:
+            return
+        from improv.pipeline import save
+        folder, notes, result, save_args = self.current
+        try:
+            save(folder, notes, result, save_args)
+        except Exception as e:
+            traceback.print_exc()
+            QMessageBox.critical(self, "Збереження", f"Не вдалося зберегти аналіз:\n{e}")
+            return
+        self.unsaved = False
+        self.saved_params = (save_args[2]["transcription_params"]["onset_threshold"],
+                             save_args[2]["transcription_params"]["frame_threshold"])
+        self.fill_history()
+        self.update_buttons()
+        self.statusBar().showMessage(f"Аналіз збережено: {folder}")
+
     def run_full_pass(self, wav, folder, source, extra=None):
+        if not self.reanalysis:
+            self.history = []
+            self.history_box.clear()
         self.last_pass = (wav, folder, source, extra)
         self.busy = True
         self.update_buttons()
         self.report.setHtml("<p><b>Розпізнаю весь запис і аналізую…</b> Це може зайняти від кількох "
                             "секунд до хвилини.</p>")
 
+        deferred = self.reanalysis
+
         def work():
             try:
-                from improv.pipeline import process_file
-                notes, result, _, _, timing = process_file(wav, folder, source, extra)
-                self.bridge.finished.emit((notes, result, folder, timing))
+                from improv.pipeline import analyse_file, save
+                notes, result, timing, save_args = analyse_file(wav, source, extra)
+                if not deferred:
+                    save(folder, notes, result, save_args)
+                self.bridge.finished.emit((notes, result, folder, timing, save_args, not deferred))
             except Exception as e:
                 traceback.print_exc()
                 self.bridge.finished.emit(e)
@@ -330,8 +392,14 @@ class MainWindow(QMainWindow):
             self.update_buttons()
             self.report.setHtml(f"<p style='color:red'>Помилка: {payload}</p>")
             return
-        notes, result, folder, timing = payload
+        notes, result, folder, timing, save_args, saved = payload
         self.notes = notes
+        self.current = (folder, notes, result, save_args)
+        self.unsaved = not saved
+        if saved:
+            from improv.transcriber import params
+            self.saved_params = (params()["onset_threshold"], params()["frame_threshold"])
+        self.remember(result)
         self.total_sec = timing.get("audio_sec") or result.get("duration_sec") or 0.0
         self.time_lbl.setText(f"{fmt_time(0)}/{fmt_time(self.total_sec)}")
         self.update_buttons()
@@ -346,7 +414,9 @@ class MainWindow(QMainWindow):
             self.scroll.horizontalScrollBar().setValue(0)
         self.reanalysis = False
         self.report.setHtml(self.report_html(result, folder, timing))
-        self.statusBar().showMessage(f"Збережено: {folder}")
+        self.update_buttons()
+        self.statusBar().showMessage("Пороги змінено, аналіз ще не збережено (кнопка «Зберегти аналіз»)"
+                                     if self.unsaved else f"Збережено: {folder}")
 
     def report_html(self, r, folder, timing):
         if not r.get("notes_count"):
@@ -506,6 +576,8 @@ class MainWindow(QMainWindow):
         self.open_btn.setEnabled(not rec and not self.busy)
         self.device_box.setEnabled(not rec)
         self.thresholds.setEnabled(not rec)
+        self.history_box.setEnabled(not rec and len(self.history) > 1)
+        self.save_btn.setEnabled(not rec and not self.busy and self.unsaved)
         has = self.wav_path is not None and not rec and not self.busy
         self.play_audio_btn.setEnabled(has)
         self.play_notes_btn.setEnabled(has and bool(self.notes))

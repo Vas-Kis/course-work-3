@@ -10,7 +10,7 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel,
                                QMainWindow, QMessageBox, QPushButton, QScrollArea,
@@ -28,6 +28,16 @@ MODES = ["Ноти їдуть до риски", "Риска їде по нота
 def fmt_time(t):
     t = int(max(0.0, t))
     return f"{t // 60}:{t % 60:02d}"
+
+
+DEFAULT_FILTER = (-30.0, 6.0)   # мінімальна гучність, дБ; мінімальна чистота тону, дБ
+
+
+def used_values(save_args):
+    """Значення повзунків, з якими насправді отримано результат (беруться з опису аналізу)."""
+    ex = save_args[2]
+    tp, nf = ex["transcription_params"], ex["noise_filter"]
+    return (tp["onset_threshold"], tp["frame_threshold"], nf["min_loudness_db"], nf["min_tone_db"])
 
 
 class Bridge(QObject):
@@ -72,7 +82,7 @@ class MainWindow(QMainWindow):
                 self.device_box.setCurrentIndex(i)
         from improv.controls import ThresholdPanel
         from improv.transcriber import SENSITIVITY
-        self.thresholds = ThresholdPanel(*SENSITIVITY["середня"])
+        self.thresholds = ThresholdPanel(*SENSITIVITY["середня"], *DEFAULT_FILTER)
         self.thresholds.changed.connect(self.on_sensitivity_changed)
         self.reanalysis_timer = QTimer(self)
         self.reanalysis_timer.setSingleShot(True)
@@ -81,7 +91,8 @@ class MainWindow(QMainWindow):
         self.reanalysis_pending = False
         self.history = []
         self.history_box = QComboBox()
-        self.history_box.setToolTip("Три останні розпізнавання цього запису: час · onset/frame · кількість нот.\n"
+        self.history_box.setToolTip("Три останні розпізнавання цього запису:\n"
+                                    "час · onset/frame/гучність/чистота тону · кількість нот.\n"
                                     "✓ - варіант, збережений у файли. Виберіть рядок, щоб повернути ці пороги.")
         self.history_box.activated.connect(self.on_history_chosen)
         self.save_btn = QPushButton("Зберегти аналіз")
@@ -147,7 +158,17 @@ class MainWindow(QMainWindow):
         side.addStretch(1)
         side_box = QWidget()
         side_box.setLayout(side)
-        side_box.setFixedWidth(250)
+        side_scroll = QScrollArea()
+        side_scroll.setWidget(side_box)
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        side_scroll.setFrameShape(QScrollArea.NoFrame)
+        for box in (self.device_box, self.history_box, self.mode_box):
+            box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            box.setMinimumContentsLength(12)
+        bar_w = side_scroll.verticalScrollBar().sizeHint().width()
+        side_scroll.setMinimumWidth(side_box.minimumSizeHint().width() + bar_w)
+        self.side_scroll = side_scroll
 
         # піано-рол
         self.roll = PianoRoll()
@@ -179,9 +200,21 @@ class MainWindow(QMainWindow):
         split.addWidget(self.report)
         split.setStretchFactor(1, 1)
 
+        self.main_split = QSplitter(Qt.Horizontal)
+        self.main_split.addWidget(side_scroll)
+        self.main_split.addWidget(split)
+        self.main_split.setCollapsible(0, False)
+        self.main_split.setCollapsible(1, False)
+        self.main_split.setStretchFactor(1, 1)
+        self.main_split.setHandleWidth(6)
+        self.main_split.handle(1).setToolTip("Потягніть, щоб змінити ширину панелі")
+        side_w = max(side_scroll.minimumWidth(), 300)
+        self.main_split.setSizes([side_w, 1300 - side_w])
+        state = QSettings("ImprovCapture", "ImprovCapture").value("side_split")
+        if state is not None:
+            self.main_split.restoreState(state)
         lay = QHBoxLayout()
-        lay.addWidget(side_box)
-        lay.addWidget(split, 1)
+        lay.addWidget(self.main_split)
         central = QWidget()
         central.setLayout(lay)
         self.setCentralWidget(central)
@@ -212,8 +245,11 @@ class MainWindow(QMainWindow):
             self.start_record()
 
     def apply_sensitivity(self):
+        from improv.noise_filter import set_filter
         from improv.transcriber import set_thresholds
-        set_thresholds(*self.thresholds.values())
+        onset, frame, loudness, tone = self.thresholds.values()
+        set_thresholds(onset, frame)
+        set_filter(loudness, tone)
 
     def start_record(self):
         self.stop_playback(reset=True)
@@ -318,24 +354,25 @@ class MainWindow(QMainWindow):
     def on_history_chosen(self, i):
         if 0 <= i < len(self.history):
             h = self.history[i]
-            self.thresholds.set_values(h["onset"], h["frame"])
+            self.thresholds.set_values(*h["values"])
             self.reanalysis_timer.stop()
             self.reanalyse()
 
-    def remember(self, result):
-        from improv.transcriber import params
-        pr = params()
-        entry = {"onset": pr["onset_threshold"], "frame": pr["frame_threshold"],
-                 "notes": result.get("notes_count", 0), "time": time.strftime("%H:%M")}
-        self.history = [h for h in self.history if (h["onset"], h["frame"]) != (entry["onset"], entry["frame"])]
+    def remember(self, result, values):
+        entry = {"values": values, "notes": result.get("notes_count", 0), "time": time.strftime("%H:%M")}
+        self.history = [h for h in self.history if h["values"] != values]
         self.history = [entry] + self.history[:2]
         self.fill_history()
 
     def fill_history(self):
         self.history_box.clear()
         for h in self.history:
-            mark = "  ✓" if (h["onset"], h["frame"]) == self.saved_params else ""
-            self.history_box.addItem(f"{h['time']} · {h['onset']:.2f}/{h['frame']:.2f} · {h['notes']} нот{mark}")
+            o, f, ld, td = h["values"]
+            mark = "  ✓" if h["values"] == self.saved_params else ""
+            self.history_box.addItem(f"{h['time']} · {o:.2f}/{f:.2f}/{ld:.0f}/{td:.0f} · {h['notes']} нот{mark}")
+            self.history_box.setItemData(self.history_box.count() - 1,
+                                         f"onset {o:.2f}, frame {f:.2f}, гучність від {ld:.0f} дБ, "
+                                         f"чистота тону від {td:.0f} дБ", Qt.ToolTipRole)
         self.history_box.setCurrentIndex(0)
 
     def save_analysis(self):
@@ -350,8 +387,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Збереження", f"Не вдалося зберегти аналіз:\n{e}")
             return
         self.unsaved = False
-        self.saved_params = (save_args[2]["transcription_params"]["onset_threshold"],
-                             save_args[2]["transcription_params"]["frame_threshold"])
+        self.saved_params = used_values(save_args)
         self.fill_history()
         self.update_buttons()
         self.statusBar().showMessage(f"Аналіз збережено: {folder}")
@@ -397,9 +433,8 @@ class MainWindow(QMainWindow):
         self.current = (folder, notes, result, save_args)
         self.unsaved = not saved
         if saved:
-            from improv.transcriber import params
-            self.saved_params = (params()["onset_threshold"], params()["frame_threshold"])
-        self.remember(result)
+            self.saved_params = used_values(save_args)
+        self.remember(result, used_values(save_args))
         self.total_sec = timing.get("audio_sec") or result.get("duration_sec") or 0.0
         self.time_lbl.setText(f"{fmt_time(0)}/{fmt_time(self.total_sec)}")
         self.update_buttons()
@@ -413,16 +448,21 @@ class MainWindow(QMainWindow):
             self.cursor = 0.0
             self.scroll.horizontalScrollBar().setValue(0)
         self.reanalysis = False
-        self.report.setHtml(self.report_html(result, folder, timing))
+        self.report.setHtml(self.report_html(result, folder, timing, save_args[2].get("noise_filter")))
         self.update_buttons()
         self.statusBar().showMessage("Пороги змінено, аналіз ще не збережено (кнопка «Зберегти аналіз»)"
                                      if self.unsaved else f"Збережено: {folder}")
 
-    def report_html(self, r, folder, timing):
+    def report_html(self, r, folder, timing, nf=None):
+        removed = ""
+        if nf:
+            removed = (f"<p style='color:#888'>Фільтр шуму відкинув {nf['removed_quiet'] + nf['removed_no_tone']} "
+                       f"з {nf['notes_found']} знайдених нот: тихіших за {nf['min_loudness_db']:.0f} дБ - "
+                       f"{nf['removed_quiet']}, без чіткого тону - {nf['removed_no_tone']}.</p>")
         if not r.get("notes_count"):
-            return "<p>Нот не знайдено. Перевірте мікрофон і рівень звуку.</p>"
+            return "<p>Нот не знайдено. Перевірте мікрофон, рівень звуку і пороги фільтра шуму.</p>" + removed
         h = [f"<h3>Аналіз</h3><p>Нот: <b>{r['notes_count']}</b>, тривалість {r['duration_sec']} с, "
-             f"діапазон {r['range'][0]} - {r['range'][1]}, у середньому {r['notes_per_sec']} нот/с.</p>"]
+             f"діапазон {r['range'][0]} - {r['range'][1]}, у середньому {r['notes_per_sec']} нот/с.</p>", removed]
         k = r.get("key")
         if k:
             h.append(f"<p><b>Тональність:</b> {k['key']} (впевненість {k['confidence']}; "
@@ -583,6 +623,7 @@ class MainWindow(QMainWindow):
         self.play_notes_btn.setEnabled(has and bool(self.notes))
 
     def closeEvent(self, e):
+        QSettings("ImprovCapture", "ImprovCapture").setValue("side_split", self.main_split.saveState())
         if self.recorder.running:
             self.recorder.stop()
         self.stop_playback()

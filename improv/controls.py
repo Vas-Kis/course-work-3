@@ -1,27 +1,29 @@
-"""Панель порогів розпізнавання: два повзунки з полями для точного числа."""
+"""Панель порогів розпізнавання: повзунки з полями для точного числа."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDoubleSpinBox, QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
 
-LIMITS = (0.10, 0.90)
-
 
 class ThresholdRow(QWidget):
     changed = Signal(float)
 
-    def __init__(self, title: str, hint: str, value: float, tooltip: str):
+    def __init__(self, title: str, hint: str, value: float, tooltip: str,
+                 lo: float = 0.10, hi: float = 0.90, step: float = 0.01, decimals: int = 2, suffix: str = ""):
         super().__init__()
+        self.scale = round(1 / step)
+        self.decimals = decimals
         self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(int(LIMITS[0] * 100), int(LIMITS[1] * 100))
-        self.slider.setValue(round(value * 100))
+        self.slider.setRange(round(lo * self.scale), round(hi * self.scale))
+        self.slider.setValue(round(value * self.scale))
         self.spin = QDoubleSpinBox()
-        self.spin.setRange(*LIMITS)
-        self.spin.setSingleStep(0.01)
-        self.spin.setDecimals(2)
+        self.spin.setRange(lo, hi)
+        self.spin.setSingleStep(step)
+        self.spin.setDecimals(decimals)
+        self.spin.setSuffix(suffix)
         self.spin.setValue(value)
-        self.spin.setFixedWidth(62)
-        self.slider.valueChanged.connect(lambda v: self._sync(v / 100))
+        self.spin.setFixedWidth(80 if suffix else 62)
+        self.slider.valueChanged.connect(lambda v: self._sync(v / self.scale))
         self.spin.valueChanged.connect(self._sync)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -37,25 +39,26 @@ class ThresholdRow(QWidget):
         self.setToolTip(tooltip)
 
     def _sync(self, v):
-        v = round(float(v), 2)
-        for w, val in ((self.slider, round(v * 100)), (self.spin, v)):
-            if (w.value() if w is self.slider else round(w.value(), 2)) != val:
-                w.blockSignals(True)
-                w.setValue(val)
-                w.blockSignals(False)
+        v = round(float(v), self.decimals)
+        self.set_value(v)
         self.changed.emit(v)
 
+    def set_value(self, v):
+        for w, val in ((self.slider, round(v * self.scale)), (self.spin, v)):
+            w.blockSignals(True)
+            w.setValue(val)
+            w.blockSignals(False)
+
     def value(self) -> float:
-        return round(self.spin.value(), 2)
+        return round(self.spin.value(), self.decimals)
 
 
 class ThresholdPanel(QWidget):
-    """Поріг onset - наскільки впевнено мережа має «почути» удар, щоб почалася нота;
-    поріг frame - до якого рівня нота вважається такою, що ще звучить."""
+    """Пороги Basic Pitch (onset, frame) і фільтр шуму (гучність, чистота тону)."""
 
     changed = Signal()
 
-    def __init__(self, onset: float, frame: float):
+    def __init__(self, onset: float, frame: float, loudness_db: float, tone_db: float):
         super().__init__()
         self.onset = ThresholdRow("Поріг початку ноти (onset)", "нижче - більше нот", onset,
                                   "Нижче - ловить тихі ноти, але й більше зайвих.\n"
@@ -65,20 +68,27 @@ class ThresholdPanel(QWidget):
                                   "Нижче - ноти тягнуться довше (з педаллю чи відлунням).\n"
                                   "Вище - ноти коротші й чіткіше розділені.\n"
                                   "Стандарт Basic Pitch 0.30, за замовчуванням тут 0.40.")
+        self.loudness = ThresholdRow("Мінімальна гучність", "вище - менше тихих фонових звуків", loudness_db,
+                                     "Ноти, тихіші за цей рівень на своєму початку, відкидаються.\n"
+                                     "0 дБ - найгучніші місця запису, -20 дБ - у 10 разів тихіше.\n"
+                                     "-60 дБ - фільтр фактично вимкнено.",
+                                     lo=-60, hi=0, step=1, decimals=0, suffix=" дБ")
+        self.tone = ThresholdRow("Чистота тону (фільтр стуку клавіш)", "вище - суворіше до шумів", tone_db,
+                                 "Нота лишається, якщо на її висоті (або 2-й чи 3-й гармоніці)\n"
+                                 "спектр виступає над сусідніми частотами хоча б на стільки дБ.\n"
+                                 "Стук клавіш - шум без такого піка. 0 дБ - фільтр вимкнено.",
+                                 lo=0, hi=20, step=1, decimals=0, suffix=" дБ")
+        self.rows = (self.onset, self.frame, self.loudness, self.tone)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(self.onset)
-        lay.addWidget(self.frame)
-        self.onset.changed.connect(lambda _: self.changed.emit())
-        self.frame.changed.connect(lambda _: self.changed.emit())
+        for r in self.rows:
+            lay.addWidget(r)
+            r.changed.connect(lambda _: self.changed.emit())
 
-    def set_values(self, onset: float, frame: float):
-        """Ставить пороги без сигналу changed (перерахунок запускає той, хто викликав)."""
-        for row, v in ((self.onset, onset), (self.frame, frame)):
-            for w, val in ((row.slider, round(v * 100)), (row.spin, v)):
-                w.blockSignals(True)
-                w.setValue(val)
-                w.blockSignals(False)
+    def set_values(self, *values):
+        """Ставить значення без сигналу changed (перерахунок запускає той, хто викликав)."""
+        for row, v in zip(self.rows, values):
+            row.set_value(v)
 
-    def values(self) -> tuple[float, float]:
-        return self.onset.value(), self.frame.value()
+    def values(self) -> tuple:
+        return tuple(r.value() for r in self.rows)

@@ -456,8 +456,11 @@ class MainWindow(QMainWindow):
     def report_html(self, r, folder, timing, nf=None):
         removed = ""
         if nf:
-            removed = (f"<p style='color:#888'>Фільтр шуму відкинув {nf['removed_quiet'] + nf['removed_no_tone']} "
-                       f"з {nf['notes_found']} знайдених нот: тихіших за {nf['min_loudness_db']:.0f} дБ - "
+            merged = nf.get("merged_repeats", 0)
+            joined = f"Повторних спрацювань тієї самої ноти злито: {merged}. " if merged else ""
+            removed = (f"<p style='color:#888'>{joined}Фільтр шуму відкинув "
+                       f"{nf['removed_quiet'] + nf['removed_no_tone']} з {nf['notes_found'] - merged} нот: "
+                       f"тихіших за {nf['min_loudness_db']:.0f} дБ - "
                        f"{nf['removed_quiet']}, без чіткого тону - {nf['removed_no_tone']}.</p>")
         if not r.get("notes_count"):
             return "<p>Нот не знайдено. Перевірте мікрофон, рівень звуку і пороги фільтра шуму.</p>" + removed

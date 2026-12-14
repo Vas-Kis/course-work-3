@@ -156,6 +156,24 @@ def transcribe_file(path: str):
     return notes, midi, cached
 
 
+def onset_peak(note: Note, window_frames: int = 3):
+    """Найбільша ймовірність атаки, яку дала мережа для цієї висоти біля початку ноти.
+
+    Нижча за поріг onset означає, що ноту склеєно лише з «тривалого звучання» (frame),
+    без розпізнаної атаки. None - якщо виходу мережі в кеші немає.
+    """
+    out = _cache["output"]
+    if out is None:
+        return None
+    onset = out["onset"]
+    a = int(round(note.start * AUDIO_SAMPLE_RATE / FFT_HOP))
+    k = note.pitch - 21
+    if not 0 <= k < onset.shape[1]:
+        return None
+    seg = onset[max(0, a - window_frames):a + window_frames + 1, k]
+    return float(seg.max()) if seg.size else None
+
+
 class LiveTranscriber:
     """Зшиває ноти з послідовних шматків.
 

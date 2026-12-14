@@ -7,8 +7,20 @@
     3 біни на півтон) виступає над сусідніми частотами за ±1,3-2 півтони, дБ. Стук клавіші -
     короткий широкосмуговий шум без такого піка, справжня нота фортепіано дає чіткий пік.
 Нота відкидається, якщо будь-яка ознака нижча за свій поріг.
+
+Перед цим зливаються повторні спрацювання: модель іноді «вмикає» ту саму ноту ще раз, поки
+вона звучить (поріг frame на мить провалюється). Нова нота приєднується до попередньої тієї ж
+висоти, якщо одночасно:
+  * вона починається не пізніше ніж через MERGE_GAP_SEC після кінця попередньої;
+  * мережа майже не бачить на її початку атаки (ймовірність onset нижча за
+    MERGE_ONSET_FRACTION від порогу onset);
+  * спектр на висоті ноти та її 2-й і 3-й гармоніках у медіані зростає менше ніж на
+    MIN_ATTACK_DB.
+Справжній повторний удар дає або чітку атаку для мережі, або стрибок енергії, тож не зливається.
 """
 from __future__ import annotations
+
+from dataclasses import replace
 
 import numpy as np
 
@@ -17,6 +29,11 @@ BINS_PER_SEMITONE = 3
 ONSET_WINDOW_SEC = 0.09
 TONE_WINDOW_SEC = 0.3
 HARMONICS = (0, 12, 19)
+MERGE_GAP_SEC = 0.6
+MIN_ATTACK_DB = 6.0
+MERGE_ONSET_FRACTION = 0.6
+ATTACK_BEFORE_FRAMES = (10, 4)
+ATTACK_AFTER_FRAMES = (3, 6)
 
 MIN_LOUDNESS_DB = -60.0
 MIN_TONE_DB = 0.0
@@ -31,7 +48,9 @@ def set_filter(min_loudness_db: float, min_tone_db: float):
 
 def params() -> dict:
     return {"min_loudness_db": MIN_LOUDNESS_DB, "min_tone_db": MIN_TONE_DB,
-            "loudness_ref": "99th percentile RMS", "tone_window_sec": TONE_WINDOW_SEC}
+            "loudness_ref": "99th percentile RMS", "tone_window_sec": TONE_WINDOW_SEC,
+            "merge_gap_sec": MERGE_GAP_SEC, "merge_min_attack_db": MIN_ATTACK_DB,
+            "merge_onset_fraction": MERGE_ONSET_FRACTION}
 
 
 def _spectra(key, audio, sr):
@@ -59,6 +78,49 @@ def _tone_db(cqt_db, pitch, a, b):
         v = float(np.median(peak - around))
         best = v if best is None else max(best, v)
     return best
+
+
+def _attack_db(cqt_db, pitch, a):
+    """Медіанний приріст спектра на початку ноти: максимум біля початку мінус середнє перед ним.
+
+    Вікна з запасом, бо момент початку ноти модель визначає з похибкою в кілька кадрів.
+    """
+    b0, b1 = ATTACK_BEFORE_FRAMES
+    rises = []
+    for h in HARMONICS:
+        k = (pitch + h - 21) * BINS_PER_SEMITONE
+        if k - 1 < 0 or k + 2 > cqt_db.shape[0]:
+            continue
+        band = cqt_db[k - 1:k + 2].max(axis=0)
+        before = band[max(0, a - b0):max(1, a - b1)].mean()
+        after = band[max(0, a - ATTACK_AFTER_FRAMES[0]):a + ATTACK_AFTER_FRAMES[1]].max()
+        rises.append(float(after - before))
+    return float(np.median(rises)) if rises else None
+
+
+def merge_repeats(key, audio, sr, notes, onset_of=None, onset_threshold=None):
+    """Повертає (ноти, скільки повторних спрацювань приєднано до попередніх нот).
+
+    onset_of(нота) - ймовірність атаки від мережі; нота з помітною атакою
+    (не нижчою за MERGE_ONSET_FRACTION * onset_threshold) не зливається.
+    """
+    cqt_db, _ = _spectra(key, audio, sr)
+    fps = sr / HOP
+    out, last, merged = [], {}, 0
+    for n in sorted(notes, key=lambda n: (n.start, n.pitch)):
+        prev = last.get(n.pitch)
+        attack = onset_of(n) if onset_of and onset_threshold is not None else None
+        if (prev is not None and n.start - out[prev].end <= MERGE_GAP_SEC
+                and (attack is None or attack < onset_threshold * MERGE_ONSET_FRACTION)):
+            rise = _attack_db(cqt_db, n.pitch, min(int(n.start * fps), cqt_db.shape[1] - 1))
+            if rise is not None and rise < MIN_ATTACK_DB:
+                p = out[prev]
+                out[prev] = replace(p, end=max(p.end, n.end), velocity=max(p.velocity, n.velocity))
+                merged += 1
+                continue
+        last[n.pitch] = len(out)
+        out.append(replace(n))
+    return out, merged
 
 
 def features(key, audio, sr, notes):

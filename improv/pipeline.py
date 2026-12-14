@@ -18,7 +18,10 @@ def analyse_file(wav_path: str, source_name: str | None = None, extra=None):
     audio, sr = librosa.load(str(wav_path), sr=ANALYSIS_SR, mono=True)
     t = time.perf_counter()
     found = len(notes)
-    notes, quiet, noisy = noise_filter.apply(transcriber._file_key(str(wav_path)), audio, sr, notes)
+    key = transcriber._file_key(str(wav_path))
+    notes, merged = noise_filter.merge_repeats(key, audio, sr, notes, transcriber.onset_peak,
+                                                 transcriber.ONSET_THRESHOLD)
+    notes, quiet, noisy = noise_filter.apply(key, audio, sr, notes)
     t_nf = time.perf_counter() - t
     t = time.perf_counter()
     result = analysis.analyze(notes, audio, sr)
@@ -26,7 +29,8 @@ def analyse_file(wav_path: str, source_name: str | None = None, extra=None):
     timing = {"transcription_sec": round(t_tr, 2), "noise_filter_sec": round(t_nf, 2),
               "analysis_sec": round(t_an, 2), "audio_sec": round(len(audio) / sr, 2),
               "model_output_cached": cached}
-    nf = dict(noise_filter.params(), notes_found=found, removed_quiet=quiet, removed_no_tone=noisy)
+    nf = dict(noise_filter.params(), notes_found=found, merged_repeats=merged,
+              removed_quiet=quiet, removed_no_tone=noisy)
     ex = {"timing": timing, "transcription_params": transcriber.params(), "noise_filter": nf}
     if extra:
         ex.update(extra)

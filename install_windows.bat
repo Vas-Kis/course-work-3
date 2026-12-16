@@ -4,7 +4,7 @@ cd /d "%~dp0"
 echo === Встановлення ImprovCapture (один раз) ===
 py -3.12 --version >nul 2>&1
 if errorlevel 1 (
-  echo Не знайдено Python 3.12. Встановіть його з python.org (див. ІНСТРУКЦІЯ.md, крок 1^).
+  echo Не знайдено Python 3.12. Встановіть його з python.org (див. INSTRUCTION.md, крок 1^).
   pause
   exit /b 1
 )

@@ -22,7 +22,7 @@ class ThresholdRow(QWidget):
         self.spin.setDecimals(decimals)
         self.spin.setSuffix(suffix)
         self.spin.setValue(value)
-        self.spin.setFixedWidth(80 if suffix else 62)
+        self.spin.setFixedWidth(max(80, self.spin.sizeHint().width()))
         self.slider.valueChanged.connect(lambda v: self._sync(v / self.scale))
         self.spin.valueChanged.connect(self._sync)
         lay = QVBoxLayout(self)

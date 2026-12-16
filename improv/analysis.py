@@ -21,7 +21,6 @@ def note_name(midi_pitch: int) -> str:
     return p.name.replace("-", "b") + str(p.octave)
 
 
-# ---------------------------------------------------------------- тональність
 def estimate_key(notes):
     if len(notes) < 8:
         return None
@@ -39,7 +38,6 @@ def estimate_key(notes):
     }
 
 
-# ---------------------------------------------------------------- темп
 def estimate_tempo(audio: np.ndarray, sr: int):
     import librosa
     if audio is None or len(audio) < sr * 4:
@@ -53,7 +51,6 @@ def estimate_tempo(audio: np.ndarray, sr: int):
     return round(tempo, 1), beats
 
 
-# ---------------------------------------------------------------- акорди
 def _segments(notes, beats, total):
     if len(beats) >= 4:
         edges = list(beats)
@@ -108,7 +105,6 @@ def top_chords(seq, n=5):
             for name, c in count.most_common(n)]
 
 
-# ---------------------------------------------------------------- мелодія і повтори
 def melody(notes, group=0.08):
     """Верхній голос (алгоритм «skyline»): нота потрапляє в мелодію, якщо в момент
     її початку не звучить вища нота; з майже одночасних нот береться найвища."""
@@ -180,7 +176,6 @@ def repeated_fragments(notes, min_len=5, max_results=5):
     return results
 
 
-# ---------------------------------------------------------------- фрази
 def phrases(notes, gap=0.4):
     """Ділить гру на фрази там, де всі ноти замовкли щонайменше на gap секунд."""
     out = []
@@ -193,7 +188,6 @@ def phrases(notes, gap=0.4):
     return [{"start": round(a, 2), "end": round(b, 2), "notes": c} for a, b, c in out]
 
 
-# ---------------------------------------------------------------- усе разом
 def analyze(notes, audio=None, sr=None):
     if not notes:
         return {"notes_count": 0, "message": "Нот не знайдено"}

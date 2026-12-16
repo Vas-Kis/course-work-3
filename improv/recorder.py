@@ -42,7 +42,6 @@ class Recorder:
         self.level = 0.0  # гучність останнього блоку (для індикатора)
         self.running = False
 
-    # ---------------------------------------------------------------- керування
     def start(self, wav_path: str, device=None):
         info = sd.query_devices(device, "input")
         self.sr = int(info["default_samplerate"])
@@ -52,9 +51,13 @@ class Recorder:
         self.running = True
         self._writer = threading.Thread(target=self._write_loop, daemon=True)
         self._writer.start()
-        self._stream = sd.InputStream(samplerate=self.sr, channels=1, dtype="float32",
-                                      device=device, callback=self._callback)
-        self._stream.start()
+        try:
+            self._stream = sd.InputStream(samplerate=self.sr, channels=1, dtype="float32",
+                                          device=device, callback=self._callback)
+            self._stream.start()
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self):
         if self._stream is not None:
@@ -69,7 +72,6 @@ class Recorder:
             self._file.close()
             self._file = None
 
-    # ---------------------------------------------------------------- внутрішнє
     def _callback(self, indata, frames, time_info, status):
         self._q.put(indata[:, 0].copy())
 
@@ -90,7 +92,6 @@ class Recorder:
                 self._buf[self._n: need] = block
                 self._n = need
 
-    # ---------------------------------------------------------------- читання
     @property
     def samples(self) -> int:
         with self._lock:

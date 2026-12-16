@@ -30,7 +30,6 @@ def fmt_time(t):
     return f"{t // 60}:{t % 60:02d}"
 
 
-DEFAULT_FILTER = (-30.0, 6.0)   # мінімальна гучність, дБ; мінімальна чистота тону, дБ
 
 
 def used_values(save_args):
@@ -71,7 +70,6 @@ class MainWindow(QMainWindow):
         self.notes_audio = None
         self.manual_until = 0.0
 
-        # верхній рядок: мікрофон, кнопки
         self.device_box = QComboBox()
         for idx, name in input_devices():
             self.device_box.addItem(f"{idx}: {name}", idx)
@@ -82,7 +80,8 @@ class MainWindow(QMainWindow):
                 self.device_box.setCurrentIndex(i)
         from improv.controls import ThresholdPanel
         from improv.transcriber import SENSITIVITY
-        self.thresholds = ThresholdPanel(*SENSITIVITY["середня"], *DEFAULT_FILTER)
+        from improv.noise_filter import MIN_LOUDNESS_DB, MIN_TONE_DB
+        self.thresholds = ThresholdPanel(*SENSITIVITY["середня"], MIN_LOUDNESS_DB, MIN_TONE_DB)
         self.thresholds.changed.connect(self.on_sensitivity_changed)
         self.reanalysis_timer = QTimer(self)
         self.reanalysis_timer.setSingleShot(True)

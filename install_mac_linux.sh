@@ -3,7 +3,7 @@
 cd "$(dirname "$0")" || exit 1
 PY=python3.12
 if ! command -v $PY >/dev/null 2>&1; then
-  echo "Не знайдено python3.12. Встановіть Python 3.12 (див. ІНСТРУКЦІЯ.md, крок 1)."
+  echo "Не знайдено python3.12. Встановіть Python 3.12 (див. INSTRUCTION.md, крок 1)."
   exit 1
 fi
 set -e

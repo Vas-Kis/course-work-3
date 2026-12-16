@@ -75,7 +75,7 @@
 ### 2. Клонування репозиторію
 
 ```bash
-git clone *[https://github.com/…/improv_capture.git]*
+git clone https://github.com/Vas-Kis/course-work-3
 cd improv_capture
 ```
 

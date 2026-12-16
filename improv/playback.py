@@ -1,4 +1,4 @@
-"""Прослуховування: запису і розпізнаних нот (простий синтезований звук) з відстеженням позиції."""
+"""Прослуховування запису і розпізнаних нот (SoundFont або простий синтез) з відстеженням позиції."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,8 +11,8 @@ SOUNDFONT_DIR = Path(__file__).resolve().parent.parent / "soundfonts"
 
 
 def find_soundfont() -> Path | None:
-    """Перший .sf2 з папки soundfonts; якщо там порожньо - TimGM6mb.sf2, що йде разом з pretty_midi."""
-    own = sorted(SOUNDFONT_DIR.glob("*.sf2")) if SOUNDFONT_DIR.is_dir() else []
+    """Перший .sf2 з папки soundfonts або її підпапок; якщо там порожньо - TimGM6mb.sf2 з pretty_midi."""
+    own = sorted(SOUNDFONT_DIR.rglob("*.sf2")) if SOUNDFONT_DIR.is_dir() else []
     if own:
         return own[0]
     try:

@@ -35,8 +35,8 @@ MERGE_ONSET_FRACTION = 0.6
 ATTACK_BEFORE_FRAMES = (10, 4)
 ATTACK_AFTER_FRAMES = (3, 6)
 
-MIN_LOUDNESS_DB = -60.0
-MIN_TONE_DB = 0.0
+MIN_LOUDNESS_DB = -30.0
+MIN_TONE_DB = 6.0
 
 _cache = {"key": None, "cqt_db": None, "rms_db": None}
 
